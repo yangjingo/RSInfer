@@ -4,6 +4,7 @@ on:
     branches: [gpu-qwen4-fp8]
     paths:
       - 'deploy/packages/kernels-qwen4/**'
+      - 'deploy/packages/qwen4/**'
       - '.github/workflows/qwen4-fp8-cpu.yml'
       - 'tests/gpu/qwen4_fp8/**'
       - 'pyproject.toml'
@@ -21,7 +22,7 @@ jobs:
       - name: Install repository CPU environment
         run: uv sync --python 3.12 --extra cpu
       - name: Reference correctness (not native serving)
-        run: uv run pytest -o addopts='' deploy/packages/kernels-qwen4/tests tests/gpu/qwen4_fp8/test_reference.py -q
+        run: uv run pytest -o addopts='' deploy/packages/kernels-qwen4/tests deploy/packages/qwen4/tests tests/gpu/qwen4_fp8/test_reference.py -q
       - name: Assemble CPU kernel workspace
         run: ./deploy/bin/rsinfer pkg install ./deploy/packages/kernels-qwen4 -w /tmp/ws-qwen4-kernels --mode copy --no-recommends --registry https://open-agent-infra.github.io/rsinfer-packages
       - name: Verify actual package gates
