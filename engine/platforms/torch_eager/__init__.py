@@ -100,6 +100,7 @@ class TorchEagerPlatform:
                 raise RuntimeError("NPU eager requires the image's torch_npu runtime") from exc
             if not self._accelerator.is_available():
                 raise RuntimeError("torch_eager was asked for NPU, but torch_npu sees no device")
+            self._accelerator.config.allow_internal_format = True
             self._accelerator.set_device(0)
             self._device_type = "npu"
         if cuda and not torch.cuda.is_available():

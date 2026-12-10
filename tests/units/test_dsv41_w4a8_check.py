@@ -26,6 +26,7 @@ def test_npu_worker_visibility_and_probe(monkeypatch: pytest.MonkeyPatch, tmp_pa
     calls: list[int] = []
     runtime = SimpleNamespace(
         is_available=lambda: True, set_device=calls.append, device_count=lambda: 1,
+        config=SimpleNamespace(allow_internal_format=False),
         get_device_properties=lambda _: SimpleNamespace(name="910B fixture", total_memory=1024),
     )
     monkeypatch.setattr("platforms.torch_eager.import_module", lambda _: SimpleNamespace(npu=runtime))
@@ -41,6 +42,7 @@ def test_npu_worker_visibility_and_probe(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert env["CUDA_VISIBLE_DEVICES"] == ""
     assert make_platform(spec).devices()[0].capabilities == ["npu"]
     assert calls == [0]
+    assert runtime.config.allow_internal_format
     args.cuda_graph = "required"
     with pytest.raises(SystemExit, match="one eager worker"):
         rank_gpus(args)
