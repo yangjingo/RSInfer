@@ -29,7 +29,7 @@
   - [x] 本地 20 个差分/边界测试通过（Python 3.13.5, torch 2.10.0+cpu, pytest 9.0.2）。
   - [x] 第一批 14 项在远端固定 CPU 环境通过： https://github.com/yangjingo/RSInfer/actions/runs/48597258797
   - [x] 动态 activation FP8 和 causal MQA score/topk 追加本地测试（6 项）。
-  - [ ] 在 RSInfer 固定 Python 3.12 / Torch 2.11 环境中执行 package Gate 0–3；本地缺依赖且不能 clone。
+  - [x] 独立 kernel package 在 RSInfer 固定 CPU 环境 install 与 verify --pyright --pytest 通过（CI 48598222760）。注意此项不包括尚未实现的 model package。
   - [ ] 权重 loader、model recipe、layers backend、QSA index/cache、PLE state、完整 GDN/MoE。
   - [ ] 原生 serve、curl、stream、chunked prefill、多请求、取消、prefix-cache、MTP state。
 - [ ] G2 迁移生产 kernel；检查真实 kernel 选择、无 sglang/vllm runtime。
@@ -50,3 +50,5 @@ OMP_NUM_THREADS=1 python -m pytest -o addopts='' deploy/packages/kernels-qwen4/t
 优先运行针对上述独立算子的 CPU 回归，再接入原生 package verify 和 E2E。未通过任何 Gate 不得声明后续 Gate 完成。
 
 2026-12-11：追加动态 FP8 activation quantization（CPU oracle，非原生 GEMM），QSA MQA score/causal block topk，零行 chunk；仍缺真实 checkpoint index/scale tensor 对齐及模型装配。QSA score 依据 SGLang qsa/mqa.py blob 9a92c1bf3a26ff7e12f8cc348868859de155bf43，TopK tie policy 为 reference 自定义稳定顺序。CI 增加独立 kernel package 安装和 verify，结果以对应 GitHub Actions 为准。
+
+常规 PR CI 48597452211 曾因原有 importlib 可空类型及本地包静态路径失败；修复为 Pyright scoped execution environment 与显式 loader guard，不降低严格检查。最终状态以新 CI 为准。
