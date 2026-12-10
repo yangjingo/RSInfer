@@ -21,7 +21,8 @@ kernel = import_module("kernels.ds1017_w4a8.unit")
 Projection = kernel.Projection
 
 
-load_expert = import_module("kernels.ds1017_w4a8.checkpoint").load_expert
+checkpoint = import_module("kernels.ds1017_w4a8.checkpoint")
+load_expert = checkpoint.load_expert
 
 
 def reference(
@@ -68,7 +69,11 @@ def main() -> None:
     parser.add_argument("--expert", help="exact checkpoint prefix, e.g. model.layers.2.mlp.experts.0")
     parser.add_argument("--atol", type=float, default=0.002)
     parser.add_argument("--rtol", type=float, default=0.01)
+    parser.add_argument("--inspect", action="store_true", help="report checkpoint metadata without an NPU")
     args = parser.parse_args()
+    if args.inspect:
+        print(json.dumps(checkpoint.inspect_checkpoint(args.model), indent=2))
+        return
 
     platform = TorchEagerPlatform(npu=True)
     probe = platform.alloc(0, 0, shape=(16, 16), dtype="bf16")

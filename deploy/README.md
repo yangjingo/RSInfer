@@ -231,3 +231,13 @@ curl -fsSN http://127.0.0.1:8000/v1/completions \
 两个层的 routed expert 都调用同一个真实 W4A8 expert，因此生成文本只用于验证链路。
 CPU 可走同一 HTTP 入口：准备时省略 `--model`，启动时改用 `--device cpu`
 并省略 `dsv41.smoke.checkpoint`。完整 DS1017 权重的 loader 和多卡仍是独立工作。
+
+也可用一条命令完成夹具准备、启动、SSE 验收和停止：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python deploy/dsv41_w4a8_e2e.py \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE"
+```
+
+成功时脚本留下 `result.json` 和运行日志。CPU 模式省略 `--model`。
+完整模型接入的验收条件见 [910B 适配目标](../doc/specs/910b-ds1017-w4a8-goal.md)。

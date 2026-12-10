@@ -48,7 +48,8 @@ def test_npu_worker_visibility_and_probe(monkeypatch: pytest.MonkeyPatch, tmp_pa
         rank_gpus(args)
 
 
-def test_load_and_prepare_modelslim_expert(tmp_path: Path) -> None:
+@pytest.mark.parametrize("index_name", ["model.safetensors.index.json", "quant_model_weights.safetensors.index.json"])
+def test_load_and_prepare_modelslim_expert(tmp_path: Path, index_name: str) -> None:
     prefix = "model.layers.2.mlp.experts.3"
     index: dict[str, str] = {}
     description: dict[str, str] = {}
@@ -65,11 +66,15 @@ def test_load_and_prepare_modelslim_expert(tmp_path: Path) -> None:
         save_file(tensors, tmp_path / filename)
         index.update(dict.fromkeys(tensors, filename))
     index["model.embed_tokens.weight"] = "should-not-be-opened.safetensors"
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    (tmp_path / index_name).write_text(json.dumps({"weight_map": index}))
     (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
 
     selected, projections = check.load_expert(tmp_path, None)
     assert selected == prefix
+    inventory = check.checkpoint.inspect_checkpoint(tmp_path)
+    assert inventory["index"] == index_name
+    assert inventory["missing_shards"] == ["should-not-be-opened.safetensors"]
+    assert inventory["weight_schemes"]["routed_experts"] == {"W4A8_DYNAMIC": 3}
     weight, scale, bias = check.kernel.prepare_projection(projections[0], torch.device("cpu"), lambda data, _: data)
     assert weight.dtype == torch.int32 and weight.shape == (1, 8, 1)
     torch.testing.assert_close(weight.view(torch.int8)[0], projections[0].weight.T)

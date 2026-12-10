@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -16,6 +16,41 @@ from kernels.ds1017_w4a8.unit import Projection
 PROJECTIONS = (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2"))
 TENSORS = ("weight", "weight_scale", "weight_offset", "scale_bias")
 EXPERT = re.compile(r"^(.+\.experts\.\d+)\.(gate_proj|up_proj|down_proj|w[123])\.weight$")
+
+
+def read_metadata(root: Path) -> tuple[str, dict[str, str], dict[str, object]]:
+    names = ("quant_model_weights.safetensors.index.json", "model.safetensors.index.json")
+    index_file = next((root / name for name in names if (root / name).is_file()), None)
+    if index_file is None:
+        raise FileNotFoundError(f"{root}: no ModelSlim or HF safetensors index ({', '.join(names)})")
+    weights = cast(dict[str, str], json.loads(index_file.read_text())["weight_map"])
+    description = cast(dict[str, object], json.loads((root / "quant_model_description.json").read_text()))
+    return index_file.name, weights, description
+
+
+def inspect_checkpoint(root: Path) -> dict[str, object]:
+    name, weights, description = read_metadata(root)
+    shards = set(weights.values())
+    schemes: dict[str, Counter[str]] = defaultdict(Counter)
+    for key in weights:
+        if not key.endswith(".weight"):
+            continue
+        path = f".{key}"
+        if ".shared_experts." in path:
+            component = "shared_experts"
+        elif EXPERT.fullmatch(key):
+            component = "routed_experts"
+        elif ".engram." in path:
+            component = "engram"
+        elif ".attn." in path or ".self_attn." in path:
+            component = "attention"
+        else:
+            component = "other"
+        value = description.get(key)
+        schemes[component][value if isinstance(value, str) else "unlisted"] += 1
+    return {"index": name, "tensor_count": len(weights), "shard_count": len(shards),
+            "missing_shards": sorted(shard for shard in shards if not (root / shard).is_file()),
+            "weight_schemes": dict(schemes)}
 
 
 def find_expert(
@@ -38,8 +73,7 @@ def find_expert(
 
 def load_expert(root: Path, requested: str | None) -> tuple[str, tuple[Projection, ...]]:
     safe_open = import_module("safetensors").safe_open
-    index = cast(dict[str, str], json.loads((root / "model.safetensors.index.json").read_text())["weight_map"])
-    description = cast(dict[str, object], json.loads((root / "quant_model_description.json").read_text()))
+    _, index, description = read_metadata(root)
     if int(str(description.get("group_size", 0))) > 0:
         raise ValueError("this check supports only per-channel ModelSlim W4A8")
     prefix, bases = find_expert(index, description, requested)
