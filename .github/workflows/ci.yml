@@ -1,8 +1,8 @@
 name: ci
 on:
-  # Pull requests run once per push; pushes run only where pull requests land.
+  # Also run CPU CI on the Ascend bring-up branch before opening a pull request.
   push:
-    branches: [master]
+    branches: [master, feat/ascend-910b-dsv41-w4a8]
   pull_request:
 jobs:
   check:

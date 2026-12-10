@@ -171,3 +171,22 @@ $A serve /path/to/model \
     - `--model A --tokenizer B` 时丢了模型的结束 token（Codex，#37）：结束 token 只从 tokenizer 目录 B 的配置里读，A 声明的（比如 `[0, 5]`）丢了，模型输出结束符以后还接着生成。现在照 SGLang 从模型目录读（`frontend.model_path`），再并上 tokenizer 自己的。
     - f32 和 HF 对比时，cuDNN 的卷积默认走 TF32，部分模型的首步 logits 差到 8e-3：GPU 测试现在关掉 TF32（`tests/gpu/support.py`）。
     - conv state 默认 bf16（照 SGLang，#35），f32 对比要加 `--conv-dtype f32`；`serve` 新增 `--kv-dtype`、`--ssm-dtype`、`--conv-dtype`。
+
+### 910B 的 DS1017 W4A8 单 expert 对照
+
+在 vLLM Ascend 官方 A2 `v0.34.0rc1` 容器中挂载本仓库和原始
+`DeepSeek-V4.1-Flash-1017-w4a8` 权重目录。在仓库根目录执行：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 PYTHONPATH=engine python deploy/dsv41_w4a8_check.py \
+  --model /data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+```
+
+脚本先用 RSInfer 的 NPU eager 平台分配张量并运行 matmul，然后通过 RSInfer
+kernel catalog 选出 Ascend expert，对比镜像中 ModelSlim W4A8 的预处理和 GMM。
+脚本按索引读取一个 routed expert，分别对照 `M=1` 和 `M=16` 的 gate/up、
+SwiGLU 与 down 输出。可以用 `--expert` 传入确切权重前缀。超出容差会退出失败。
+
+`deploy/packages/ds1017-w4a8` 是可装入工作区的测试阶段 kernel 包。
+本阶段覆盖单算子和设备平台，完整 `ds1017` 模型的 ModelSlim loader、
+MoE 路由接线和多卡部署另行接入。

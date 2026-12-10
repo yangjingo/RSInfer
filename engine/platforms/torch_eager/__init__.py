@@ -1,4 +1,4 @@
-"""Eager torch, on the CPU or on this process's CUDA devices (doc/specs/platform.md §2.3).
+"""Eager torch, on CPU, CUDA, or Ascend NPU (doc/specs/platform.md §2.3).
 
 A buffer is a torch tensor, handed out by ``tensor(buf)``, zero-filled as sglang fills its
 pools. The address of a buffer is its tensor's ``data_ptr()``. There is no graph capture:
@@ -17,7 +17,9 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from importlib import import_module
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -81,24 +83,38 @@ class TorchVirtualRange:
 @dataclass(eq=False)
 class TorchStream:
     device: int
-    raw: torch.cuda.Stream | None
-    """The device's current CUDA stream; ``None`` on the CPU."""
+    raw: Any
+    """The accelerator's current stream; ``None`` on the CPU."""
 
 
 class TorchEagerPlatform:
-    def __init__(self, *, cuda: bool = False) -> None:
+    def __init__(self, *, cuda: bool = False, npu: bool = False) -> None:
+        if cuda and npu:
+            raise ValueError("torch_eager needs one device type per process")
+        self._accelerator: Any = torch.cuda if cuda else None
+        self._device_type = "cuda" if cuda else "cpu"
+        if npu:
+            try:
+                self._accelerator = import_module("torch_npu").npu
+            except ImportError as exc:
+                raise RuntimeError("NPU eager requires the image's torch_npu runtime") from exc
+            if not self._accelerator.is_available():
+                raise RuntimeError("torch_eager was asked for NPU, but torch_npu sees no device")
+            self._accelerator.set_device(0)
+            self._device_type = "npu"
         if cuda and not torch.cuda.is_available():
             raise RuntimeError("torch_eager was asked for CUDA, but torch sees no CUDA device")
-        self._cuda = cuda
         self._devices = self._probe()
 
     def _probe(self) -> list[DeviceInfo]:
-        if self._cuda:
+        if self._accelerator is not None:
             out: list[DeviceInfo] = []
-            for i in range(torch.cuda.device_count()):
-                props = torch.cuda.get_device_properties(i)
-                out.append(DeviceInfo(i, props.name, props.total_memory,
-                                      ["cuda", f"sm_{props.major}{props.minor}"]))
+            for i in range(self._accelerator.device_count()):
+                props = self._accelerator.get_device_properties(i)
+                capabilities = [self._device_type]
+                if self._device_type == "cuda":
+                    capabilities.append(f"sm_{props.major}{props.minor}")
+                out.append(DeviceInfo(i, props.name, props.total_memory, capabilities))
             return out
         try:
             total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
@@ -109,7 +125,7 @@ class TorchEagerPlatform:
     def _device(self, device: int) -> torch.device:
         if not 0 <= device < len(self._devices):
             raise ValueError(f"no device {device}")
-        return torch.device("cuda", device) if self._cuda else torch.device("cpu")
+        return torch.device(self._device_type, device) if self._accelerator is not None else torch.device("cpu")
 
     # -- Platform -------------------------------------------------------------
 
@@ -161,19 +177,25 @@ class TorchEagerPlatform:
 
     def stream(self, device: int) -> TorchStream:
         d = self._device(device)
-        return TorchStream(device, torch.cuda.current_stream(d) if self._cuda else None)
+        return TorchStream(device, self._accelerator.current_stream(d) if self._accelerator is not None else None)
 
     def synchronize(self, device: int) -> None:
         d = self._device(device)
-        if self._cuda:
-            torch.cuda.synchronize(d)
+        if self._accelerator is not None:
+            self._accelerator.synchronize(d)
+
+    def empty_cache(self) -> None:
+        if self._accelerator is not None:
+            self._accelerator.empty_cache()
 
     def graph(self) -> GraphRecorder:
         raise NotImplementedError("torch_eager runs eagerly: it records no graphs")
 
     def info(self) -> PlatformInfo:
-        return PlatformInfo(NAME, {"torch": torch.__version__, "cuda": torch.version.cuda or "",
-                                   "device": "cuda" if self._cuda else "cpu"})
+        versions = {"torch": torch.__version__, "cuda": torch.version.cuda or "", "device": self._device_type}
+        if self._device_type == "npu":
+            versions["torch-npu"] = version("torch-npu")
+        return PlatformInfo(NAME, versions)
 
 
 if TYPE_CHECKING:

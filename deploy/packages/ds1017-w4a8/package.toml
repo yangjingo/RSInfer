@@ -1,0 +1,17 @@
+[package]
+name = "kernels-ds1017-w4a8"
+version = "0.1.0"
+category = "kernel"
+description = "Ascend eager single-expert ModelSlim W4A8 for DS1017."
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["npu"]
+python_packages = ["torch_npu"]
+
+[provides]
+capabilities = ["op.pack.ds1017-w4a8@1"]
+
+[entry]
+units_root = "units"

@@ -148,7 +148,7 @@ class WeightStore:
             # its blocks. A rollback after a failed reload then had the old weights pin the blocks
             # the failed attempt freed, and the old state pools no longer fit
             # (doc/framework-bugs/2026-11-13-a-weight-dtype-change-runs-out-of-memory-and-its-rollback-is-unconfirmed.md).
-            torch.cuda.empty_cache()
+            getattr(self.platform, "empty_cache", torch.cuda.empty_cache)()
         for d in decls:
             moved |= existing
             if self.asleep:
