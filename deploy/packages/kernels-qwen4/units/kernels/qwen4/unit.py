@@ -1,9 +1,12 @@
 """Register isolated reference definitions in the RSInfer kernel catalog."""
 from typing import Any
 from core.contracts.kernels import Definition, Implementation, KernelFn, Solution, Tolerance
-from kernels.qwen4 import ops
+from kernels.qwen4 import ops, index_quant
 
 DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
+    ("qwen4.fp8_dynamic_linear@1", "Dynamic row-group FP8 activation and block weight linear reference", index_quant.fp8_dynamic_linear, Tolerance(atol=1e-5, rtol=1e-5), False),
+    ("qwen4.qsa_index_score@1", "QSA MQA score over prepared compressed keys", index_quant.qsa_index_score, Tolerance(atol=1e-5, rtol=1e-5), False),
+    ("qwen4.qsa_select@1", "Causal stable block top-k reference", index_quant.qsa_select, Tolerance(), True),
     ("qwen4.fp8_weight_linear@1", "Weight-only block FP8 reference linear", ops.fp8_linear, Tolerance(atol=1e-5, rtol=1e-5), False),
     ("qwen4.hc_mix@1", "Gated residual input mix", ops.hc_mix, Tolerance(atol=1e-5, rtol=1e-5), False),
     ("qwen4.hc_inject@1", "Gated residual injection", ops.hc_inject, Tolerance(atol=1e-5, rtol=1e-5), False),

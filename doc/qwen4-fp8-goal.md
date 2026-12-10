@@ -25,8 +25,10 @@
 
 - [ ] G0 冻结官方权重 index、scale 布局、上游基线 commit 和环境版本。
 - [ ] G1 完整四层包与 CPU 原生服务：install/verify，随机权重，真实模型前向，无黑盒/假 logits。
-  - [x] 独立 reference kernel package：8 个 definition，纯 PyTorch correctness。
-  - [x] 本地 14 个差分/边界测试通过（Python 3.13.5, torch 2.10.0+cpu, pytest 9.0.2）。
+  - [x] 独立 reference kernel package：11 个 definition，纯 PyTorch correctness。
+  - [x] 本地 20 个差分/边界测试通过（Python 3.13.5, torch 2.10.0+cpu, pytest 9.0.2）。
+  - [x] 第一批 14 项在远端固定 CPU 环境通过： https://github.com/yangjingo/RSInfer/actions/runs/48597258797
+  - [x] 动态 activation FP8 和 causal MQA score/topk 追加本地测试（6 项）。
   - [ ] 在 RSInfer 固定 Python 3.12 / Torch 2.11 环境中执行 package Gate 0–3；本地缺依赖且不能 clone。
   - [ ] 权重 loader、model recipe、layers backend、QSA index/cache、PLE state、完整 GDN/MoE。
   - [ ] 原生 serve、curl、stream、chunked prefill、多请求、取消、prefix-cache、MTP state。
@@ -38,7 +40,7 @@
 ## 本次可复现检查
 
 ```sh
-OMP_NUM_THREADS=1 python -m pytest -o addopts='' deploy/packages/kernels-qwen4/tests/test_ops.py -q
+OMP_NUM_THREADS=1 python -m pytest -o addopts='' deploy/packages/kernels-qwen4/tests -q
 ```
 
 本轮测试只验证 reference ops 的数学/状态语义，不验证 Kernel Catalog 实际加载、完整模型、GPU 性能、上游全层精度。FP8 weight linear 仅反量化参考，不是动态 activation FP8 GEMM；QSA 输入为已选逻辑块，不含 Indexer 投影或 paged cache；PLE conv 只返回 pre-activation 卷积和显式 history。所有 reference solution 标为 capturable=false。不得以该包替代生产 GPU kernel。
@@ -46,3 +48,5 @@ OMP_NUM_THREADS=1 python -m pytest -o addopts='' deploy/packages/kernels-qwen4/t
 ## CI
 
 优先运行针对上述独立算子的 CPU 回归，再接入原生 package verify 和 E2E。未通过任何 Gate 不得声明后续 Gate 完成。
+
+2026-12-11：追加动态 FP8 activation quantization（CPU oracle，非原生 GEMM），QSA MQA score/causal block topk，零行 chunk；仍缺真实 checkpoint index/scale tensor 对齐及模型装配。QSA score 依据 SGLang qsa/mqa.py blob 9a92c1bf3a26ff7e12f8cc348868859de155bf43，TopK tie policy 为 reference 自定义稳定顺序。CI 增加独立 kernel package 安装和 verify，结果以对应 GitHub Actions 为准。
