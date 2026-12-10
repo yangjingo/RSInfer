@@ -73,7 +73,10 @@ markers = [
 include = ["engine", "tests", "deploy"]
 extraPaths = ["engine", "."]
 # Local packages are not on the bare core runtime import path; scope their static paths.
-executionEnvironments = [{root = "deploy/packages/kernels-qwen4", extraPaths = ["deploy/packages/kernels-qwen4/units", "engine", "."]}]
+executionEnvironments = [
+    {root = "deploy/packages/kernels-qwen4", extraPaths = ["deploy/packages/kernels-qwen4/units", "engine", "."]},
+    {root = "deploy/packages/qwen4", extraPaths = ["deploy/packages/qwen4/units", "engine", "."]},
+]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = false

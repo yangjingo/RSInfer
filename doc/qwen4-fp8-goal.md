@@ -52,3 +52,5 @@ OMP_NUM_THREADS=1 python -m pytest -o addopts='' deploy/packages/kernels-qwen4/t
 2026-12-11：追加动态 FP8 activation quantization（CPU oracle，非原生 GEMM），QSA MQA score/causal block topk，零行 chunk；仍缺真实 checkpoint index/scale tensor 对齐及模型装配。QSA score 依据 SGLang qsa/mqa.py blob 9a92c1bf3a26ff7e12f8cc348868859de155bf43，TopK tie policy 为 reference 自定义稳定顺序。CI 增加独立 kernel package 安装和 verify，结果以对应 GitHub Actions 为准。
 
 常规 PR CI 48597452211 曾因原有 importlib 可空类型及本地包静态路径失败；修复为 Pyright scoped execution environment 与显式 loader guard，不降低严格检查。最终状态以新 CI 为准。
+
+追加 8 项配置与状态几何测试：deploy/packages/qwen4/units/models/qwen4_config.py，支持官方 40 层配置字段及四层异构前缀。明确 PLE layer IDs 1-based 与 QSA 页对齐约束；StateSpec 仍只是布局计划，未注册真实 StateDecl 或 StateStore。CPU 专用 CI 48598459652 已成功，常规 CI 48598474227 的 Pyright 已通过（截至读取时 pytest 仍运行）。
