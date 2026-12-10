@@ -19,4 +19,8 @@ jobs:
       - name: Install repository CPU environment
         run: uv sync --python 3.12 --extra cpu
       - name: Reference correctness (not native serving)
-        run: uv run pytest -o addopts='' deploy/packages/kernels-qwen4/tests/test_ops.py -q
+        run: uv run pytest -o addopts='' deploy/packages/kernels-qwen4/tests -q
+      - name: Assemble CPU kernel workspace
+        run: ./deploy/bin/rsinfer pkg install ./deploy/packages/kernels-qwen4 -w /tmp/ws-qwen4-kernels --mode copy --no-recommends --registry https://open-agent-infra.github.io/rsinfer-packages
+      - name: Verify actual package gates
+        run: ./deploy/bin/rsinfer pkg verify -w /tmp/ws-qwen4-kernels --pyright --pytest

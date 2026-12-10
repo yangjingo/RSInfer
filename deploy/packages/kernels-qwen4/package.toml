@@ -22,4 +22,4 @@ capabilities = []
 units_root = "units"
 
 [verify]
-pytest = ["tests/test_ops.py"]
+pytest = ["tests/test_ops.py", "tests/test_index_quant.py"]
