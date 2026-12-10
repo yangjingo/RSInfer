@@ -107,3 +107,51 @@ class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
         for item in registrations():
             ctx.register("kernels.catalog@1", item, label="DS1017 W4A8 expert")
+        if config["dsv41.smoke.checkpoint"]:
+            register_smoke_moe(ctx, config["dsv41.smoke.checkpoint"], config["dsv41.smoke.expert"])
+
+
+def register_smoke_moe(ctx: Any, checkpoint: str, selection: str) -> None:
+    """Selected only in the single-rank, one-routed-expert DS1017 serving fixture."""
+    import sys
+    from pathlib import Path
+
+    from kernels.ds1017_w4a8.checkpoint import load_expert
+
+    npu = import_module("torch_npu")
+    prefix, projections = load_expert(Path(checkpoint), selection or None)
+    packed = prepare_expert(projections, torch.device("npu", 0), npu.npu_format_cast)
+    catalog = ctx.use("kernels.catalog@1")
+    reported: set[str] = set()
+
+    def smoke_moe(
+        group: Any, x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.Tensor,
+        gate_bf16: torch.Tensor, w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor,
+        sw13: torch.Tensor, ss13: torch.Tensor, sp13: torch.Tensor,
+        sw2: torch.Tensor, ss2: torch.Tensor, sp2: torch.Tensor, topk: int, route_scale: float,
+        limit: float, to_physical: torch.Tensor | None = None, copies: torch.Tensor | None = None,
+        taken: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if group.size != 1 or topk != 1 or gate_weight.shape[0] != 1:
+            raise ValueError("the W4A8 smoke kernel requires a single-rank, single-expert fixture")
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
+        gate = catalog.resolve("reference.ds.moe_gate@1")
+        shared = catalog.resolve("reference.ds.shared_expert@1")
+        scale, _ = gate(x, gate_weight, gate_bias, topk, route_scale)
+        run_expert = catalog.resolve(ASCEND)
+        _, _, routed = run_expert(packed, x, limit)
+        out = (routed.float() * scale + shared(x, sw13, ss13, sp13, sw2, ss2, sp2, limit)).to(x.dtype)
+        phase = "single-token" if x.shape[0] == 1 else "multi-token"
+        if phase not in reported:
+            ctx.platform.synchronize(0)
+            print(f"DS1017 W4A8 smoke: {phase} executed {prefix}", file=sys.stderr, flush=True)
+            reported.add(phase)
+        return out
+
+    ctx.register(
+        "kernels.catalog@1",
+        Implementation(Solution("ascend.ds.moe@1", "ds.moe@1", f"{__name__}:register_smoke_moe",
+                                library="torch_npu", requires=["npu"]), smoke_moe),
+        label="DS1017 W4A8 serving fixture",
+    )

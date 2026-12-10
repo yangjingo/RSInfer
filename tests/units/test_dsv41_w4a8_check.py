@@ -114,3 +114,42 @@ def test_kernel_registration_requires_eager_npu() -> None:
                 catalog.select(check.kernel.OP, {}, backend="ascend")
         with pytest.raises(LookupError, match="capturable"):
             catalog.select(check.kernel.OP, {}, backend="ascend", capture=True)
+
+
+def test_smoke_moe_uses_catalog_routed_expert(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    from core.contracts.kernels import Definition, Implementation, Solution
+
+    catalog = KernelCatalog(["npu"])
+    catalog.register(Definition("ds.moe@1", "Full MoE", "reference.ds.moe@1"))
+    for item in check.kernel.registrations():
+        if isinstance(item, Definition):
+            catalog.register(item)
+    catalog.register(Implementation(Solution(check.kernel.ASCEND, check.kernel.OP, "test:routed", requires=["npu"]),
+                                    lambda packed, x, limit: (x, x, x * 2)))
+    for name, fn in (
+        ("moe_gate", lambda x, *args: (torch.full((x.shape[0], 1), 0.25), torch.zeros(x.shape[0], 1))),
+        ("shared_expert", lambda x, *args: torch.ones_like(x)),
+    ):
+        definition = f"ds.{name}@1"
+        catalog.register(Implementation(Solution(f"reference.{definition}", definition, "test:ref"), fn))
+    fake_npu = SimpleNamespace(npu_format_cast=lambda data, _: data)
+    monkeypatch.setattr(check.kernel, "import_module", lambda _: fake_npu)
+    monkeypatch.setattr(check.kernel, "prepare_expert", lambda *args: object())
+    monkeypatch.setattr(check.kernel, "torch", SimpleNamespace(device=lambda *args: torch.device("cpu")))
+    monkeypatch.setattr("kernels.ds1017_w4a8.checkpoint.load_expert", lambda *args: ("expert.0", ()))
+    ctx = SimpleNamespace(
+        use=lambda _: catalog,
+        register=lambda _, item, **kwargs: catalog.register(item),
+        platform=SimpleNamespace(synchronize=lambda _: None),
+    )
+    check.kernel.register_smoke_moe(ctx, str(tmp_path), "")
+    assert catalog.select("ds.moe@1", {}).solution == "ascend.ds.moe@1"
+    run_moe = catalog.resolve("ascend.ds.moe@1")
+    gate = torch.ones(1, 8)
+    for rows in (4, 1):
+        x = torch.ones(rows, 8)
+        result = run_moe(SimpleNamespace(size=1), x, gate, *([gate] * 12), 1, 1.0, 0.0)
+        torch.testing.assert_close(result, torch.full_like(x, 1.5))
+    report = capsys.readouterr().err
+    assert "multi-token executed expert.0" in report and "single-token executed expert.0" in report

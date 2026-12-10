@@ -190,3 +190,44 @@ SwiGLU 与 down 输出。可以用 `--expert` 传入确切权重前缀。超出�
 `deploy/packages/ds1017-w4a8` 是可装入工作区的测试阶段 kernel 包。
 本阶段覆盖单算子和设备平台，完整 `ds1017` 模型的 ModelSlim loader、
 MoE 路由接线和多卡部署另行接入。
+
+#### 用 `rsinfer serve` 验证 HTTP 到 W4A8 expert
+
+在上面的 A2 镜像里，用同一 Python 环境运行。准备一个
+[`rsinfer-packages` 在 `1abf82b` 的 checkout](https://github.com/open-agent-infra/rsinfer-packages/tree/1abf82b)。
+把以下路径设成容器内的实际路径。输出目录由脚本新建：
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+export PACKAGES_DIR=/workspace/rsinfer-packages
+export FIXTURE=/tmp/dsv41-w4a8-e2e
+
+PYTHONPATH=engine:. python deploy/dsv41_w4a8_serve_fixture.py \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE"
+
+ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 PYTHONPATH=engine:. \
+  python deploy/rsinfer.py serve "$FIXTURE/model" \
+    --workspace "$FIXTURE/workspace" --run "$FIXTURE/run" \
+    --device npu --name ds1017-smoke --port 8000 --cuda-graph off \
+    --page-size 4 --max-context 64 --max-rows 1 --token-budget 32 \
+    --disable-radix-cache --set state.kv.pages=64 --set state.swa.slots=8 \
+    --set "dsv41.smoke.checkpoint=$MODEL_PATH"
+```
+
+另开终端发送一次流式请求：
+
+```bash
+curl -fsSN http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ds1017-smoke","prompt":"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10","max_tokens":16,"temperature":0,"ignore_eos":true,"stream":true}'
+```
+
+通过条件是响应以 `finish_reason: length` 和 `[DONE]` 结束，worker 日志同时出现
+`DS1017 W4A8 smoke: multi-token executed` 和 `DS1017 W4A8 smoke: single-token executed`。
+使用 `--expert` 指定权重前缀时，在 serve 里同步设
+`--set dsv41.smoke.expert=<prefix>`。
+
+这个两层夹具保留 CSA2、SWA、Engram 和模型前向，其余权重为生成数据，
+两个层的 routed expert 都调用同一个真实 W4A8 expert，因此生成文本只用于验证链路。
+CPU 可走同一 HTTP 入口：准备时省略 `--model`，启动时改用 `--device cpu`
+并省略 `dsv41.smoke.checkpoint`。完整 DS1017 权重的 loader 和多卡仍是独立工作。
