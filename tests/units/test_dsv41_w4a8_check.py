@@ -44,7 +44,7 @@ def test_npu_worker_visibility_and_probe(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert calls == [0]
     assert runtime.config.allow_internal_format
     args.cuda_graph = "required"
-    with pytest.raises(SystemExit, match="one eager worker"):
+    with pytest.raises(SystemExit, match="one eager worker per NPU"):
         rank_gpus(args)
 
 

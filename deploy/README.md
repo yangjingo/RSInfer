@@ -241,3 +241,30 @@ ASCEND_RT_VISIBLE_DEVICES=0 python deploy/dsv41_w4a8_e2e.py \
 
 成功时脚本留下 `result.json` 和运行日志。CPU 模式省略 `--model`。
 完整模型接入的验收条件见 [910B 适配目标](../doc/specs/910b-ds1017-w4a8-goal.md)。
+
+#### ModelSlim 分片计划和 TP/EP 启动
+
+以下命令使用镜像原有的 Python。若不在容器里，请通过 `RSINFER_PYTHON`
+指定安装了相关依赖的解释器。
+
+- 离线检查一个 rank 的全 checkpoint 读取计划，无需打开张量分片。
+- 并行检查用真实 checkpoint 验证 TP 重建 Q 投影、EP 权重归属和 HCCL 通信。
+- HTTP smoke 原生启动 RSInfer 的两层夹具。指定 `--keep-running` 可在验收通过后继续发请求。
+
+```bash
+./deploy/bin/dsv41-w4a8 rank-plan --model "$MODEL_PATH" \
+  --world-size 16 --tp-size 8 --rank 0
+
+# 在两台 910B A2 节点上用同一命令，NODE_RANK 分别为 0、1。
+NNODES=2 NPROC_PER_NODE=8 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" \
+  ./deploy/bin/dsv41-w4a8 parallel-check --model "$MODEL_PATH" --device npu --tp-size 8
+
+ASCEND_RT_VISIBLE_DEVICES=0 ./deploy/bin/dsv41-w4a8 serve-smoke \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE" \
+  --port 8000 --keep-running
+```
+
+`parallel-check` 每个 rank 输出一次 JSON。TP 组内重建的投影必须和原始张量一致，
+EP 收集到的专家编号必须和 rank 归属一致。它还运行每 rank 的一个 W4A8 expert，
+检查全组归约输出有限。完整 DS1017 前向还需要接入 ModelSlim 参数声明、
+W8A8 层实现、Engram 存储以及 TP 激活归约。两层 HTTP smoke 的权重组成见上节。

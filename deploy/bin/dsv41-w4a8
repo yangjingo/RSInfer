@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$root"
+export PYTHONPATH="$root/engine:$root${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+python="${RSINFER_PYTHON:-python3}"
+case "${1:-}" in
+  inspect)
+    shift
+    exec "$python" deploy/dsv41_w4a8_check.py --inspect "$@"
+    ;;
+  serve-smoke)
+    shift
+    exec "$python" deploy/dsv41_w4a8_e2e.py "$@"
+    ;;
+  rank-plan)
+    shift
+    exec "$python" -m deploy.dsv41_w4a8_parallel --plan-only "$@"
+    ;;
+  parallel-check)
+    shift
+    exec "$python" -m torch.distributed.run \
+      --nnodes "${NNODES:-1}" --nproc-per-node "${NPROC_PER_NODE:-2}" \
+      --node-rank "${NODE_RANK:-0}" --master-addr "${MASTER_ADDR:-127.0.0.1}" \
+      --master-port "${MASTER_PORT:-29611}" -m deploy.dsv41_w4a8_parallel "$@"
+    ;;
+  *)
+    echo "usage: $0 {inspect|rank-plan|serve-smoke|parallel-check} --model CHECKPOINT [options]" >&2
+    exit 2
+    ;;
+esac

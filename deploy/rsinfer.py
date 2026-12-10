@@ -37,6 +37,7 @@ import time
 import types
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -265,16 +266,24 @@ def rank_gpus(args: argparse.Namespace) -> list[int]:
     """The physical GPU of each worker (rank): ``--gpus`` names one a rank; else ``--ranks`` workers on
     the one ``--gpu`` gives (or on the CPU: the numbers are then not used)."""
     if args.device == "npu":
-        if args.gpus or args.ranks != 1 or args.cuda_graph != "off":
-            raise SystemExit("--device npu supports one eager worker; use --gpu to select its NPU")
-        return [worker_gpu(args.gpu, "ASCEND_RT_VISIBLE_DEVICES")]
+        if args.cuda_graph != "off":
+            raise SystemExit("--device npu requires one eager worker per NPU and --cuda-graph off")
+        if not args.gpus:
+            if args.ranks != 1:
+                raise SystemExit("use --gpus to assign multiple NPU ranks")
+            gpu = worker_gpu(args.gpu, "ASCEND_RT_VISIBLE_DEVICES")
+            if gpu < 0:
+                raise SystemExit("--gpu must name a nonnegative NPU index")
+            return [gpu]
     if args.gpus:
         try:
             gpus = [int(g) for g in args.gpus.split(",")]
         except ValueError:
             raise SystemExit(f"--gpus {args.gpus!r}: physical GPU indices separated by commas") from None
-        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device != "cuda":
+        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device not in ("cuda", "npu"):
             raise SystemExit("--gpus names one GPU a worker: not with --gpu, another --ranks, or --device cpu")
+        if args.device == "npu" and (any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus)):
+            raise SystemExit("--gpus must name distinct nonnegative NPU indices")
         return gpus
     if args.ranks < 1:
         raise SystemExit("--ranks must be at least 1")
@@ -388,9 +397,15 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     # they also share the model between them (expert parallel) is the model family's (its recipe).
     args.rank_gpus = rank_gpus(args)
     ranks = len(args.rank_gpus)
+    tp_size = args.tp_size
+    if tp_size < 1 or ranks % tp_size:
+        raise SystemExit("--tp-size must be positive and divide the number of ranks")
+    if tp_size > 1 and not getattr(recipe, "SUPPORTS_TP", False):
+        raise SystemExit("the installed model recipe does not declare tensor-parallel model support")
     topology = Topology(
         hosts=[HostSpec(host, args.control_host, str(run / HOST / "snapshots"))],
-        mesh=Mesh({"tp": 1} if ranks == 1 else {"dp": ranks}),
+        mesh=Mesh({"tp": tp_size, "dp": ranks // tp_size} if tp_size > 1
+                  else {"tp": 1} if ranks == 1 else {"dp": ranks}),
         placement=[RankPlacement(rank, host, gpu) for rank, gpu in enumerate(args.rank_gpus)],
         roles=[RoleSpec("frontend", [], hosts=[host]), RoleSpec("sched", [], hosts=[host], leads_epochs=True),
                RoleSpec("worker", workers, per_rank=True, platform="cuda_graph" if graphs else "torch_eager",
@@ -403,7 +418,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "frontend.http_bind": args.host, "frontend.http_port": args.port, "frontend.scheduler": SCHED,
         "frontend.response_timeout_s": float(args.timeout),
         # scheduler host
-        "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks,
+        "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks // tp_size,
         "sched.frontend_host": HOST, "sched.max_batch": args.max_rows,
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
@@ -423,9 +438,16 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "plan.cuda_graph": args.cuda_graph, "plan.graph_buckets": args.graph_buckets,
         "plan.graph_memory_bytes": args.graph_memory_bytes,
         **recipe.config(args, cfg, model),
+        **({"comm.tp_size": tp_size, "comm.size": ranks} if tp_size > 1 else {}),
+        **({"comm.device_backend": "hccl"} if npu and ranks > 1 else {}),
         **parse_set(args.set),
     }
     run.mkdir(parents=True, exist_ok=True)
+    if tp_size > 1:
+        if config["comm.tp_size"] != tp_size or config["comm.size"] != ranks or config["sched.domains"] != ranks // tp_size:
+            raise SystemExit("manual TP, EP and scheduling configuration must match --tp-size and the topology")
+        if not config.get("comm.rendezvous"):
+            config["comm.rendezvous"] = (run / f"comm-{uuid.uuid4().hex}").as_uri()
     topo_file, config_file = run / "topology.json", run / "config.json"
     topo_file.write_bytes(msgspec.json.encode(topology))
     config_file.write_text(json.dumps(config, indent=1))
@@ -1090,9 +1112,10 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     d = s.add_argument_group("device and memory")
     d.add_argument("--device", choices=("cuda", "cpu", "npu"), default="cuda")
     d.add_argument("--gpu", type=int, help="the worker's accelerator index (default: first visible device, else 0)")
-    d.add_argument("--gpus", help="several workers, one on each of these CUDA devices (physical indices separated by "
+    d.add_argument("--gpus", help="several workers, one on each of these accelerator devices (physical indices separated by "
                    "commas): each serves requests of its own (data parallel), and model families that shard weights "
                    "across ranks do so per their recipe")
+    d.add_argument("--tp-size", type=int, default=1, help="workers per tensor-parallel scheduling domain")
     d.add_argument("--ranks", type=int, default=1, help="that many workers on one device (--gpu, or the CPU): for "
                    "trying several ranks where there is one card")
     d.add_argument("--mem-fraction", type=float, default=0.85, help="device share of weights and states "

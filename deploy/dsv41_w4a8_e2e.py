@@ -64,6 +64,7 @@ def main() -> None:
     parser.add_argument("--expert", default="", help="exact routed-expert prefix")
     parser.add_argument("--port", type=int, default=18081)
     parser.add_argument("--control-host", default="127.0.0.1")
+    parser.add_argument("--keep-running", action="store_true", help="keep the engine after successful validation")
     args = parser.parse_args()
 
     out = args.out.resolve()
@@ -101,14 +102,16 @@ def main() -> None:
     if args.model:
         command.extend(("--set", f"dsv41.smoke.checkpoint={fixture['checkpoint']}",
                         "--set", f"dsv41.smoke.expert={fixture['expert']}"))
+    passed = False
     try:
         subprocess.run(command, env=env, cwd=ROOT, check=True)
         result = request_stream(args.port)
         if args.model:
             check_expert(run, fixture["expert"])
         result.update(device="npu" if args.model else "cpu", expert=fixture["expert"] or None)
+        passed = True
     finally:
-        if (run / "engine.json").is_file():
+        if (run / "engine.json").is_file() and not (passed and args.keep_running):
             subprocess.run([*cli, "stop", "--run", str(run)], env=env, cwd=ROOT,
                            check=sys.exc_info()[0] is None)
 
