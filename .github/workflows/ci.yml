@@ -44,9 +44,4 @@ jobs:
         run: uv run pytest -n 2 --ignore=tests/framework
       - name: DS1017 CPU HTTP smoke
         if: github.ref_name == 'feat/ascend-910b-dsv41-w4a8' || github.head_ref == 'feat/ascend-910b-dsv41-w4a8'
-        run: |
-          git init "$RUNNER_TEMP/rsinfer-packages"
-          git -C "$RUNNER_TEMP/rsinfer-packages" fetch --depth=1 https://github.com/open-agent-infra/rsinfer-packages.git 1abf82b1577acef24f4c74dcda6f4d9b8e81a42e
-          git -C "$RUNNER_TEMP/rsinfer-packages" checkout --detach FETCH_HEAD
-          uv run --no-sync python deploy/dsv41_w4a8_e2e.py \
-            --packages "$RUNNER_TEMP/rsinfer-packages" --out "$RUNNER_TEMP/ds1017-http"
+        run: uv run --no-sync python deploy/dsv41_w4a8_e2e.py --out "$RUNNER_TEMP/ds1017-http"

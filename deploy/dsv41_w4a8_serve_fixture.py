@@ -9,14 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGES_URL = "https://github.com/open-agent-infra/rsinfer-packages.git"
+BUNDLED_PACKAGES = ROOT / "deploy/vendor/ds1017"
 PACKAGES_REV = "1abf82b1577acef24f4c74dcda6f4d9b8e81a42e"
 KERNEL = ROOT / "deploy/packages/ds1017-w4a8"
 # Packages tested by this fixture on eager; the staged modifications are local to the fixture.
@@ -91,8 +90,8 @@ def write_checkpoint(workspace: Path, model: Path, width: int, limit: float) -> 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--packages", type=Path, default=os.getenv("RSINFER_DS1017_PACKAGES"),
-                        help="local package checkout; defaults to fetching the pinned revision")
+    parser.add_argument("--packages", type=Path, default=os.getenv("RSINFER_DS1017_PACKAGES", str(BUNDLED_PACKAGES)),
+                        help="local package checkout (defaults to the bundled DS1017 packages)")
     parser.add_argument("--out", type=Path, required=True, help="new fixture directory")
     parser.add_argument("--model", type=Path, help="real ModelSlim W4A8 checkpoint; omit for the CPU fixture")
     parser.add_argument("--expert", default="", help="exact checkpoint routed-expert prefix")
@@ -103,21 +102,12 @@ def main() -> None:
     model_path = args.model.resolve() if args.model else None
     registry, workspace = out / "registry", out / "workspace"
     try:
-        if args.packages is None:
-            print(f"Fetching rsinfer-packages at {PACKAGES_REV[:7]}", file=sys.stderr, flush=True)
-            with tempfile.TemporaryDirectory(prefix="rsinfer-packages-") as temp:
-                git = ["git", "-C", temp]
-                subprocess.run([*git, "init", "--quiet"], check=True)
-                subprocess.run([*git, "fetch", "--quiet", "--depth=1", PACKAGES_URL, PACKAGES_REV], check=True)
-                subprocess.run([*git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], check=True)
-                stage_registry(Path(temp), registry)
-        else:
-            stage_registry(args.packages.resolve(), registry)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        stage_registry(args.packages.resolve(), registry)
+    except (OSError, ValueError) as exc:
         parser.exit(1, f"error: could not prepare DS1017 package registry: {exc}\n")
     command = [
         sys.executable, str(ROOT / "deploy/rsinfer.py"), "pkg", "install", "ds1017",
-        "--registry", str(registry), "-w", str(workspace), "--no-recommends", "--mode", "copy",
+        "--registry", str(registry), "-w", str(workspace), "--no-recommends", "--offline", "--mode", "copy",
         "--device", "npu" if model_path is not None else "cpu",
     ]
     if model_path is not None:

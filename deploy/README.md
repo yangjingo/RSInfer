@@ -193,14 +193,14 @@ MoE 路由接线和多卡部署另行接入。
 
 #### 用 `rsinfer serve` 验证 HTTP 到 W4A8 expert
 
-在 A2 镜像里直接传入真实 checkpoint，RSInfer 会拉取固定版本的包、生成两层夹具并启动：
+在 A2 镜像里直接传入真实 checkpoint，RSInfer 会用分支内的 DS1017 包离线装配工作区、生成两层夹具并启动：
 
 ```bash
 RSINFER_PYTHON="$(command -v python3)" ./deploy/bin/rsinfer serve /path/to/w4a8-checkpoint --dsv41-smoke
 curl -fsS http://127.0.0.1:8000/v1/models
 ```
 
-离线环境可用 `RSINFER_DS1017_PACKAGES` 指向已有的 `rsinfer-packages` checkout。
+如需验证另一份包源码，可用 `RSINFER_DS1017_PACKAGES` 指向本地 checkout。
 启动日志会显示本次夹具目录。服务使用一个真实 routed expert，其余权重由脚本生成。
 需要独立生成夹具或选择特定 expert 时，见下面的分步命令。
 

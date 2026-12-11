@@ -58,7 +58,7 @@ def check_expert(run: Path, expert: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--packages", required=True, type=Path)
+    parser.add_argument("--packages", type=Path, help="local package checkout (defaults to bundled packages)")
     parser.add_argument("--out", required=True, type=Path, help="new fixture and log directory")
     parser.add_argument("--model", type=Path, help="real W4A8 checkpoint; omit for CPU")
     parser.add_argument("--expert", default="", help="exact routed-expert prefix")
@@ -71,7 +71,9 @@ def main() -> None:
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT / "engine"), str(ROOT)))}
     env.setdefault("OMP_NUM_THREADS", "1")
     setup = [sys.executable, str(ROOT / "deploy/dsv41_w4a8_serve_fixture.py"),
-             "--packages", str(args.packages.resolve()), "--out", str(out)]
+             "--out", str(out)]
+    if args.packages is not None:
+        setup.extend(("--packages", str(args.packages.resolve())))
     if args.model:
         setup.extend(("--model", str(args.model.resolve()), "--expert", args.expert))
     subprocess.run(setup, env=env, cwd=ROOT, check=True)
