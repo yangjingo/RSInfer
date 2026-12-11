@@ -360,6 +360,11 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         recipe_ws = None
     recipe_entry = recipe_for(cfg, workspace=recipe_ws)
     recipe = recipe_entry.module
+    # A smoke workspace can be assembled after argv was parsed. Apply its recipe
+    # defaults without replacing any options already parsed from an explicit workspace.
+    recipe_options = argparse.ArgumentParser(add_help=False)
+    recipe.add_arguments(recipe_options.add_argument_group("model recipe"))
+    recipe_options.parse_args([], namespace=args)
     requested_pkgs = [recipe_entry.package_name]
     if args.hicache_size > 0:
         requested_pkgs.append("hicache")

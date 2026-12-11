@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,27 +30,30 @@ def test_serve_smoke_prepares_workspace_before_planning(tmp_path: Path, monkeypa
     (checkpoint / "config.json").write_text("{}")
     run = tmp_path / "run"
 
-    def prepare(command: list[str], **kwargs: Any) -> SimpleNamespace:
-        assert command[command.index("--model") + 1] == str(checkpoint)
+    run_fixture = rsinfer.subprocess.run
+
+    def prepare(command: list[str], **kwargs: Any) -> Any:
+        model_option = command.index("--model")
+        assert command[model_option + 1] == str(checkpoint)
         fixture = Path(command[command.index("--out") + 1])
         assert not fixture.exists()
-        fixture.mkdir()
-        (fixture / "fixture.json").write_text('{"expert":"expert.0"}')
-        return SimpleNamespace(returncode=0)
+        # Generate a real bundled workspace without requiring torch_npu or model shards.
+        result = run_fixture(command[:model_option] + command[model_option + 2:], **kwargs)
+        if result.returncode == 0:
+            (fixture / "fixture.json").write_text('{"expert":"expert.0"}')
+        return result
 
-    def plan(args: argparse.Namespace) -> None:
-        assert args.device == "npu"
-        assert args.served_model_name == "ds1017-smoke"
-        assert args.workspace.parent.parent.parent == run
-        assert Path(args.model).parent == args.workspace.parent
-        assert rsinfer.parse_set(args.set)["dsv41.smoke.checkpoint"] == str(checkpoint)
-        assert rsinfer.parse_set(args.set)["dsv41.smoke.expert"] == "expert.0"
-        raise SystemExit("planned")
-
+    monkeypatch.delenv("RSINFER_DS1017_PACKAGES", raising=False)
+    # The expert tests import a different kernels package before this test starts.
+    monkeypatch.delitem(sys.modules, "kernels", raising=False)
     monkeypatch.setattr(rsinfer.subprocess, "run", prepare)
-    monkeypatch.setattr(rsinfer, "plan", plan)
-    with pytest.raises(SystemExit, match="planned"):
-        rsinfer.main(["serve", str(checkpoint), "--dsv41-smoke", "--run", str(run)])
+    assert rsinfer.main(["serve", str(checkpoint), "--dsv41-smoke", "--run", str(run), "--dry-run"]) == 0
+    config = json.loads((run / "config.json").read_text())
+    assert config["frontend.model"] == "ds1017-smoke"
+    assert config["dsv4.backend"] == "auto"
+    assert not config["state.swa.cuda_copy"]
+    assert config["dsv41.smoke.checkpoint"] == str(checkpoint)
+    assert config["dsv41.smoke.expert"] == "expert.0"
 
 
 def test_fixture_reports_missing_package_checkout(tmp_path: Path) -> None:
