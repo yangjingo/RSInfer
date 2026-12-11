@@ -18,9 +18,11 @@ vLLM's level-2 sleep does; contents a ``refit`` put there are gone then.
 from __future__ import annotations
 
 import glob
+import json
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -40,6 +42,23 @@ def safetensors_files(path: str) -> list[str]:
     ``*.safetensors`` of the directory but ``consolidated.safetensors`` when others exist."""
     if os.path.isfile(path):
         return [path]
+    root = Path(path).resolve()
+    index = root / "quant_model_weights.safetensors.index.json"
+    if index.is_file():
+        shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+        files = []
+        for name in shards:
+            if not isinstance(name, str) or not name.endswith(".safetensors"):
+                raise ValueError(f"{index}: invalid safetensors shard {name!r}")
+            shard = (root / name).resolve()
+            if not shard.is_relative_to(root):
+                raise ValueError(f"{index}: checkpoint shard escapes its root: {name}")
+            if not shard.is_file():
+                raise FileNotFoundError(f"{index}: missing shard {name}")
+            files.append(str(shard))
+        if not files:
+            raise ValueError(f"{index}: checkpoint index has no tensors")
+        return files
     files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
     files = [f for f in files if not f.endswith("consolidated.safetensors")] or files
     if not files:
@@ -148,7 +167,7 @@ class WeightStore:
             # its blocks. A rollback after a failed reload then had the old weights pin the blocks
             # the failed attempt freed, and the old state pools no longer fit
             # (doc/framework-bugs/2026-11-13-a-weight-dtype-change-runs-out-of-memory-and-its-rollback-is-unconfirmed.md).
-            torch.cuda.empty_cache()
+            getattr(self.platform, "empty_cache", torch.cuda.empty_cache)()
         for d in decls:
             moved |= existing
             if self.asleep:

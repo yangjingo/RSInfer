@@ -171,3 +171,111 @@ $A serve /path/to/model \
     - `--model A --tokenizer B` 时丢了模型的结束 token（Codex，#37）：结束 token 只从 tokenizer 目录 B 的配置里读，A 声明的（比如 `[0, 5]`）丢了，模型输出结束符以后还接着生成。现在照 SGLang 从模型目录读（`frontend.model_path`），再并上 tokenizer 自己的。
     - f32 和 HF 对比时，cuDNN 的卷积默认走 TF32，部分模型的首步 logits 差到 8e-3：GPU 测试现在关掉 TF32（`tests/gpu/support.py`）。
     - conv state 默认 bf16（照 SGLang，#35），f32 对比要加 `--conv-dtype f32`；`serve` 新增 `--kv-dtype`、`--ssm-dtype`、`--conv-dtype`。
+
+### 910B 的 DS1017 W4A8 单 expert 对照
+
+在 vLLM Ascend 官方 A2 `v0.34.0rc1` 容器中挂载本仓库和原始
+`DeepSeek-V4.1-Flash-1017-w4a8` 权重目录。在仓库根目录执行：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 PYTHONPATH=engine python deploy/dsv41_w4a8_check.py \
+  --model /data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+```
+
+脚本先用 RSInfer 的 NPU eager 平台分配张量并运行 matmul，然后通过 RSInfer
+kernel catalog 选出 Ascend expert，对比镜像中 ModelSlim W4A8 的预处理和 GMM。
+脚本按索引读取一个 routed expert，分别对照 `M=1` 和 `M=16` 的 gate/up、
+SwiGLU 与 down 输出。可以用 `--expert` 传入确切权重前缀。超出容差会退出失败。
+
+`deploy/packages/ds1017-w4a8` 是可装入工作区的测试阶段 kernel 包。
+本阶段覆盖单算子和设备平台，完整 `ds1017` 模型的 ModelSlim loader、
+MoE 路由接线和多卡部署另行接入。
+
+#### 用 `rsinfer serve` 验证 HTTP 到 W4A8 expert
+
+在 A2 镜像里直接传入真实 checkpoint，RSInfer 会用分支内的 DS1017 包离线装配工作区、生成两层夹具并启动：
+
+```bash
+RSINFER_PYTHON="$(command -v python3)" ./deploy/bin/rsinfer serve /path/to/w4a8-checkpoint --dsv41-smoke
+curl -fsS http://127.0.0.1:8000/v1/models
+```
+
+如需验证另一份包源码，可用 `RSINFER_DS1017_PACKAGES` 指向本地 checkout。
+启动日志会显示本次夹具目录。服务使用一个真实 routed expert，其余权重由脚本生成。
+需要独立生成夹具或选择特定 expert 时，见下面的分步命令。
+
+在上面的 A2 镜像里，用同一 Python 环境运行。准备一个
+[`rsinfer-packages` 在 `1abf82b` 的 checkout](https://github.com/open-agent-infra/rsinfer-packages/tree/1abf82b)。
+把以下路径设成容器内的实际路径。输出目录由脚本新建：
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+export PACKAGES_DIR=/workspace/rsinfer-packages
+export FIXTURE=/tmp/dsv41-w4a8-e2e
+
+PYTHONPATH=engine:. python deploy/dsv41_w4a8_serve_fixture.py \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE"
+
+ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 PYTHONPATH=engine:. \
+  python deploy/rsinfer.py serve "$FIXTURE/model" \
+    --workspace "$FIXTURE/workspace" --run "$FIXTURE/run" \
+    --device npu --name ds1017-smoke --port 8000 --cuda-graph off \
+    --page-size 4 --max-context 64 --max-rows 1 --token-budget 32 \
+    --disable-radix-cache --set state.kv.pages=64 --set state.swa.slots=8 \
+    --set "dsv41.smoke.checkpoint=$MODEL_PATH"
+```
+
+另开终端发送一次流式请求：
+
+```bash
+curl -fsSN http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ds1017-smoke","prompt":"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10","max_tokens":16,"temperature":0,"ignore_eos":true,"stream":true}'
+```
+
+通过条件是响应以 `finish_reason: length` 和 `[DONE]` 结束，worker 日志同时出现
+`DS1017 W4A8 smoke: multi-token executed` 和 `DS1017 W4A8 smoke: single-token executed`。
+使用 `--expert` 指定权重前缀时，在 serve 里同步设
+`--set dsv41.smoke.expert=<prefix>`。
+
+这个两层夹具保留 CSA2、SWA、Engram 和模型前向，其余权重为生成数据，
+两个层的 routed expert 都调用同一个真实 W4A8 expert，因此生成文本只用于验证链路。
+CPU 可走同一 HTTP 入口：准备时省略 `--model`，启动时改用 `--device cpu`
+并省略 `dsv41.smoke.checkpoint`。完整 DS1017 权重的 loader 和多卡仍是独立工作。
+
+也可用一条命令完成夹具准备、启动、SSE 验收和停止：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python deploy/dsv41_w4a8_e2e.py \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE"
+```
+
+成功时脚本留下 `result.json` 和运行日志。CPU 模式省略 `--model`。
+完整模型接入的验收条件见 [910B 适配目标](../doc/specs/910b-ds1017-w4a8-goal.md)。
+
+#### ModelSlim 分片计划和 TP/EP 启动
+
+以下命令使用镜像原有的 Python。若不在容器里，请通过 `RSINFER_PYTHON`
+指定安装了相关依赖的解释器。
+
+- 离线检查一个 rank 的全 checkpoint 读取计划，无需打开张量分片。
+- 并行检查用真实 checkpoint 验证 TP 重建 Q 投影、EP 权重归属和 HCCL 通信。
+- HTTP smoke 原生启动 RSInfer 的两层夹具。指定 `--keep-running` 可在验收通过后继续发请求。
+
+```bash
+./deploy/bin/dsv41-w4a8 rank-plan --model "$MODEL_PATH" \
+  --world-size 16 --tp-size 8 --rank 0
+
+# 在两台 910B A2 节点上用同一命令，NODE_RANK 分别为 0、1。
+NNODES=2 NPROC_PER_NODE=8 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" \
+  ./deploy/bin/dsv41-w4a8 parallel-check --model "$MODEL_PATH" --device npu --tp-size 8
+
+ASCEND_RT_VISIBLE_DEVICES=0 ./deploy/bin/dsv41-w4a8 serve-smoke \
+  --packages "$PACKAGES_DIR" --model "$MODEL_PATH" --out "$FIXTURE" \
+  --port 8000 --keep-running
+```
+
+`parallel-check` 每个 rank 输出一次 JSON。TP 组内重建的投影必须和原始张量一致，
+EP 收集到的专家编号必须和 rank 归属一致。它还运行每 rank 的一个 W4A8 expert，
+检查全组归约输出有限。完整 DS1017 前向还需要接入 ModelSlim 参数声明、
+W8A8 层实现、Engram 存储以及 TP 激活归约。两层 HTTP smoke 的权重组成见上节。

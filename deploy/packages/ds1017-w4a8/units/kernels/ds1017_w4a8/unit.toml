@@ -1,0 +1,12 @@
+[unit]
+id = "kernels.ds1017_w4a8"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.ds1017_w4a8.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[config]
+"dsv41.smoke.checkpoint" = { type = "str", default = "", binding = "startup", doc = "ModelSlim checkpoint directory for the single-expert serving fixture." }
+"dsv41.smoke.expert" = { type = "str", default = "", binding = "startup", doc = "Exact checkpoint expert prefix for the serving fixture." }

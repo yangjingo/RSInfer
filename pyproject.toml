@@ -71,6 +71,7 @@ markers = [
 
 [tool.pyright]
 include = ["engine", "tests", "deploy"]
+exclude = ["deploy/vendor"]
 extraPaths = ["engine", "."]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"

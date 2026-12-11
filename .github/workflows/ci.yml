@@ -1,8 +1,8 @@
 name: ci
 on:
-  # Pull requests run once per push; pushes run only where pull requests land.
+  # Also run CPU CI on the Ascend bring-up branch before opening a pull request.
   push:
-    branches: [master]
+    branches: [master, feat/ascend-910b-dsv41-w4a8]
   pull_request:
 jobs:
   check:
@@ -42,3 +42,6 @@ jobs:
       - name: pytest without tests/framework (the framework did not change)
         if: steps.scope.outputs.framework == 'false'
         run: uv run pytest -n 2 --ignore=tests/framework
+      - name: DS1017 CPU HTTP smoke
+        if: github.ref_name == 'feat/ascend-910b-dsv41-w4a8' || github.head_ref == 'feat/ascend-910b-dsv41-w4a8'
+        run: uv run --no-sync python deploy/dsv41_w4a8_e2e.py --out "$RUNNER_TEMP/ds1017-http"

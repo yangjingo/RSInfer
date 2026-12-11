@@ -96,7 +96,8 @@ def make_platform(spec: ProcSpec) -> Platform:
     if spec.platform == "torch_eager":
         from platforms.torch_eager import TorchEagerPlatform
 
-        return TorchEagerPlatform(cuda=bool(spec.platform_options.get("cuda", 0)))
+        return TorchEagerPlatform(cuda=bool(spec.platform_options.get("cuda", 0)),
+                                  npu=bool(spec.platform_options.get("npu", 0)))
     if spec.platform == "cuda_graph":
         from platforms.cuda_graph import CudaGraphPlatform
 

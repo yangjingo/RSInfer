@@ -33,10 +33,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -246,17 +248,17 @@ def _is_engine(argv: list[str]) -> bool:
 # ------------------------------------------------------------------ serve
 
 
-def worker_gpu(requested: int | None) -> int:
+def worker_gpu(requested: int | None, visibility: str = "CUDA_VISIBLE_DEVICES") -> int:
     """The physical GPU the topology places the worker on. The node agent sets each engine
     process's ``CUDA_VISIBLE_DEVICES`` from the topology alone, so without ``--gpu`` the caller's
     own ``CUDA_VISIBLE_DEVICES`` decides here, or every engine of a machine lands on GPU 0."""
     if requested is not None:
         return requested
-    first = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+    first = os.environ.get(visibility, "").split(",")[0].strip()
     if not first:
         return 0
     if not first.isdigit():
-        raise SystemExit(f"CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']!r}: give the worker's GPU "
+        raise SystemExit(f"{visibility}={os.environ[visibility]!r}: give the worker's device "
                          "by index with --gpu")
     return int(first)
 
@@ -264,13 +266,25 @@ def worker_gpu(requested: int | None) -> int:
 def rank_gpus(args: argparse.Namespace) -> list[int]:
     """The physical GPU of each worker (rank): ``--gpus`` names one a rank; else ``--ranks`` workers on
     the one ``--gpu`` gives (or on the CPU: the numbers are then not used)."""
+    if args.device == "npu":
+        if args.cuda_graph != "off":
+            raise SystemExit("--device npu requires one eager worker per NPU and --cuda-graph off")
+        if not args.gpus:
+            if args.ranks != 1:
+                raise SystemExit("use --gpus to assign multiple NPU ranks")
+            gpu = worker_gpu(args.gpu, "ASCEND_RT_VISIBLE_DEVICES")
+            if gpu < 0:
+                raise SystemExit("--gpu must name a nonnegative NPU index")
+            return [gpu]
     if args.gpus:
         try:
             gpus = [int(g) for g in args.gpus.split(",")]
         except ValueError:
             raise SystemExit(f"--gpus {args.gpus!r}: physical GPU indices separated by commas") from None
-        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device != "cuda":
+        if args.gpu is not None or args.ranks not in (1, len(gpus)) or args.device not in ("cuda", "npu"):
             raise SystemExit("--gpus names one GPU a worker: not with --gpu, another --ranks, or --device cpu")
+        if args.device == "npu" and (any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus)):
+            raise SystemExit("--gpus must name distinct nonnegative NPU indices")
         return gpus
     if args.ranks < 1:
         raise SystemExit("--ranks must be at least 1")
@@ -346,6 +360,11 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         recipe_ws = None
     recipe_entry = recipe_for(cfg, workspace=recipe_ws)
     recipe = recipe_entry.module
+    # A smoke workspace can be assembled after argv was parsed. Apply its recipe
+    # defaults without replacing any options already parsed from an explicit workspace.
+    recipe_options = argparse.ArgumentParser(add_help=False)
+    recipe.add_arguments(recipe_options.add_argument_group("model recipe"))
+    recipe_options.parse_args([], namespace=args)
     requested_pkgs = [recipe_entry.package_name]
     if args.hicache_size > 0:
         requested_pkgs.append("hicache")
@@ -377,19 +396,26 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         weights = ""
     args.dummy = not weights
     cuda = args.device == "cuda"
+    npu = args.device == "npu"
     host = HostId(HOST)
     graphs = cuda and args.cuda_graph != "off"
     # Several workers are data parallel: each has requests of its own (a scheduling domain). Whether
     # they also share the model between them (expert parallel) is the model family's (its recipe).
     args.rank_gpus = rank_gpus(args)
     ranks = len(args.rank_gpus)
+    tp_size = args.tp_size
+    if tp_size < 1 or ranks % tp_size:
+        raise SystemExit("--tp-size must be positive and divide the number of ranks")
+    if tp_size > 1 and not getattr(recipe, "SUPPORTS_TP", False):
+        raise SystemExit("the installed model recipe does not declare tensor-parallel model support")
     topology = Topology(
         hosts=[HostSpec(host, args.control_host, str(run / HOST / "snapshots"))],
-        mesh=Mesh({"tp": 1} if ranks == 1 else {"dp": ranks}),
+        mesh=Mesh({"tp": tp_size, "dp": ranks // tp_size} if tp_size > 1
+                  else {"tp": 1} if ranks == 1 else {"dp": ranks}),
         placement=[RankPlacement(rank, host, gpu) for rank, gpu in enumerate(args.rank_gpus)],
         roles=[RoleSpec("frontend", [], hosts=[host]), RoleSpec("sched", [], hosts=[host], leads_epochs=True),
                RoleSpec("worker", workers, per_rank=True, platform="cuda_graph" if graphs else "torch_eager",
-                        platform_options={"cuda": 1} if cuda else {},
+                        platform_options={args.device: 1} if cuda or npu else {},
                         env=dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {})])
     config: dict[str, Any] = {
         # frontend
@@ -398,7 +424,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "frontend.http_bind": args.host, "frontend.http_port": args.port, "frontend.scheduler": SCHED,
         "frontend.response_timeout_s": float(args.timeout),
         # scheduler host
-        "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks,
+        "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks // tp_size,
         "sched.frontend_host": HOST, "sched.max_batch": args.max_rows,
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
@@ -418,9 +444,16 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "plan.cuda_graph": args.cuda_graph, "plan.graph_buckets": args.graph_buckets,
         "plan.graph_memory_bytes": args.graph_memory_bytes,
         **recipe.config(args, cfg, model),
+        **({"comm.tp_size": tp_size, "comm.size": ranks} if tp_size > 1 else {}),
+        **({"comm.device_backend": "hccl"} if npu and ranks > 1 else {}),
         **parse_set(args.set),
     }
     run.mkdir(parents=True, exist_ok=True)
+    if tp_size > 1:
+        if config["comm.tp_size"] != tp_size or config["comm.size"] != ranks or config["sched.domains"] != ranks // tp_size:
+            raise SystemExit("manual TP, EP and scheduling configuration must match --tp-size and the topology")
+        if not config.get("comm.rendezvous"):
+            config["comm.rendezvous"] = (run / f"comm-{uuid.uuid4().hex}").as_uri()
     topo_file, config_file = run / "topology.json", run / "config.json"
     topo_file.write_bytes(msgspec.json.encode(topology))
     config_file.write_text(json.dumps(config, indent=1))
@@ -746,6 +779,41 @@ class _StartupProgress:
             )
 
 
+def prepare_dsv41_smoke(args: argparse.Namespace, run: Path) -> None:
+    """Prepare the single-expert NPU workspace before entering normal serve."""
+    if (args.workspace is not None or args.source.resolve() != REPO
+            or args.weights or args.tokenizer or args.dummy or args.layers):
+        raise SystemExit("--dsv41-smoke prepares its own model and workspace; pass only the real checkpoint directory")
+    args.device = "npu"
+    if args.tp_size != 1 or len(rank_gpus(args)) != 1:
+        raise SystemExit("--dsv41-smoke requires a single NPU")
+    checkpoint = Path(args.model).resolve()
+    read_config(checkpoint)
+    run.mkdir(parents=True, exist_ok=True)
+    fixture = Path(tempfile.mkdtemp(prefix="dsv41-", dir=run)) / "fixture"
+    print(f"Preparing DSv4.1 smoke (two synthetic layers, one real W4A8 expert) in {fixture}",
+          file=sys.stderr, flush=True)
+    prepare = subprocess.run([
+        sys.executable, str(REPO / "deploy/dsv41_w4a8_serve_fixture.py"),
+        "--model", str(checkpoint), "--out", str(fixture),
+    ], env=env(REPO))
+    if prepare.returncode:
+        raise SystemExit(f"could not prepare DSv4.1 smoke workspace (exit {prepare.returncode}): {fixture}")
+    expert = json.loads((fixture / "fixture.json").read_text())["expert"]
+    args.model = str(fixture / "model")
+    args.workspace = fixture / "workspace"
+    args.served_model_name = args.served_model_name or "ds1017-smoke"
+    args.page_size, args.max_context, args.max_rows, args.token_budget = 4, 64, 1, 32
+    args.disable_radix_cache = True
+    args.set = [
+        "state.kv.pages=64",
+        "state.swa.slots=8",
+        *args.set,
+        "dsv41.smoke.checkpoint=" + json.dumps(str(checkpoint)),
+        "dsv41.smoke.expert=" + json.dumps(expert),
+    ]
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     args.model = args.model or args.model_option
     if not args.model:
@@ -757,6 +825,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if procs:  # its control plane is gone, not what it started: a worker left behind keeps its GPU memory
         raise SystemExit(f"processes {procs} of an earlier engine in {run} are still running: stop them first with "
                          f"rsinfer stop --run {args.run}")
+    if args.dsv41_smoke:
+        prepare_dsv41_smoke(args, run)
     topo, config, tunables, recipe = plan(args)
     command = serve_command(args, topo, config, tunables)
     if args.dry_run:
@@ -1075,6 +1145,8 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     m = s.add_argument_group("model")
     m.add_argument("--weights", type=Path, help="directory of *.safetensors (default: the model directory)")
     m.add_argument("--dummy", action="store_true", help="dummy weights")
+    m.add_argument("--dsv41-smoke", action="store_true",
+                   help="serve a two-layer validation model with one real DSv4.1 W4A8 expert on Ascend")
     m.add_argument("--tokenizer", type=Path, help="tokenizer directory (default: the model directory)")
     m.add_argument("--layers", type=int, default=0, help="keep only the first N decoder layers")
     m.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
@@ -1083,12 +1155,12 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     for entry in _installed_recipes(workspace):
         entry.module.add_arguments(s.add_argument_group(f"{entry.module.NAME} models"))
     d = s.add_argument_group("device and memory")
-    d.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    d.add_argument("--gpu", type=int, help="the worker's CUDA device, by physical index (default: the first of "
-                   "CUDA_VISIBLE_DEVICES, else 0)")
-    d.add_argument("--gpus", help="several workers, one on each of these CUDA devices (physical indices separated by "
+    d.add_argument("--device", choices=("cuda", "cpu", "npu"), default="cuda")
+    d.add_argument("--gpu", type=int, help="the worker's accelerator index (default: first visible device, else 0)")
+    d.add_argument("--gpus", help="several workers, one on each of these accelerator devices (physical indices separated by "
                    "commas): each serves requests of its own (data parallel), and model families that shard weights "
                    "across ranks do so per their recipe")
+    d.add_argument("--tp-size", type=int, default=1, help="workers per tensor-parallel scheduling domain")
     d.add_argument("--ranks", type=int, default=1, help="that many workers on one device (--gpu, or the CPU): for "
                    "trying several ranks where there is one card")
     d.add_argument("--mem-fraction", type=float, default=0.85, help="device share of weights and states "
