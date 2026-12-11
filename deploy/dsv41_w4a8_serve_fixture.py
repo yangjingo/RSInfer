@@ -9,12 +9,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+PACKAGES_URL = "https://github.com/open-agent-infra/rsinfer-packages.git"
+PACKAGES_REV = "1abf82b1577acef24f4c74dcda6f4d9b8e81a42e"
 KERNEL = ROOT / "deploy/packages/ds1017-w4a8"
 # Packages tested by this fixture on eager; the staged modifications are local to the fixture.
 EAGER_PACKAGES = {
@@ -24,11 +27,14 @@ EAGER_PACKAGES = {
 
 
 def stage_registry(source: Path, dest: Path) -> None:
-    for manifest in (source / "packages").glob("*/*/package.toml"):
+    packages = source / "packages"
+    staged: set[str] = set()
+    for manifest in sorted(packages.glob("*/*/package.toml")):
         name = tomllib.loads(manifest.read_text())["package"]["name"]
         if name not in EAGER_PACKAGES:
             continue
-        path = dest / manifest.parent.relative_to(source / "packages")
+        staged.add(name)
+        path = dest / manifest.parent.relative_to(packages)
         shutil.copytree(manifest.parent, path, ignore=shutil.ignore_patterns("__pycache__", ".git"))
         text = manifest.read_text()
         text, count = re.subn(r'^devices\s*=\s*\["cpu", "cuda"\]', 'devices = ["cpu", "cuda", "npu"]',
@@ -36,6 +42,11 @@ def stage_registry(source: Path, dest: Path) -> None:
         if count != 1:
             raise ValueError(f"unexpected device manifest in {manifest}")
         (path / "package.toml").write_text(text)
+    if missing := EAGER_PACKAGES - staged:
+        raise ValueError(
+            f"{source}: missing DS1017 packages ({', '.join(sorted(missing))}); "
+            f"use the rsinfer-packages checkout at {PACKAGES_REV}"
+        )
 
 
 def tiny_config(width: int, limit: float) -> dict[str, Any]:
@@ -80,7 +91,8 @@ def write_checkpoint(workspace: Path, model: Path, width: int, limit: float) -> 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--packages", type=Path, required=True, help="RSInfer packages checkout at 1abf82b")
+    parser.add_argument("--packages", type=Path, default=os.getenv("RSINFER_DS1017_PACKAGES"),
+                        help="local package checkout; defaults to fetching the pinned revision")
     parser.add_argument("--out", type=Path, required=True, help="new fixture directory")
     parser.add_argument("--model", type=Path, help="real ModelSlim W4A8 checkpoint; omit for the CPU fixture")
     parser.add_argument("--expert", default="", help="exact checkpoint routed-expert prefix")
@@ -90,7 +102,19 @@ def main() -> None:
         parser.error("--out must be a new directory")
     model_path = args.model.resolve() if args.model else None
     registry, workspace = out / "registry", out / "workspace"
-    stage_registry(args.packages, registry)
+    try:
+        if args.packages is None:
+            print(f"Fetching rsinfer-packages at {PACKAGES_REV[:7]}", file=sys.stderr, flush=True)
+            with tempfile.TemporaryDirectory(prefix="rsinfer-packages-") as temp:
+                git = ["git", "-C", temp]
+                subprocess.run([*git, "init", "--quiet"], check=True)
+                subprocess.run([*git, "fetch", "--quiet", "--depth=1", PACKAGES_URL, PACKAGES_REV], check=True)
+                subprocess.run([*git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], check=True)
+                stage_registry(Path(temp), registry)
+        else:
+            stage_registry(args.packages.resolve(), registry)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"error: could not prepare DS1017 package registry: {exc}\n")
     command = [
         sys.executable, str(ROOT / "deploy/rsinfer.py"), "pkg", "install", "ds1017",
         "--registry", str(registry), "-w", str(workspace), "--no-recommends", "--mode", "copy",
@@ -99,7 +123,7 @@ def main() -> None:
     if model_path is not None:
         command.insert(5, str(KERNEL))
     subprocess.run(command, check=True, env={**os.environ, "PYTHONPATH": str(ROOT / "engine")})
-    sys.path.insert(0, str(workspace / "engine"))
+    sys.path[:0] = [str(workspace / "engine"), str(ROOT)]
     width, limit = 64, 10.0
     selection = args.expert
     if model_path is not None:

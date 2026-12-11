@@ -16,10 +16,46 @@ from core.nodeagent.agent import child_env
 from core.supervisor.protocol import ProcSpec
 from unit.runtime import ProcessPlan
 from deploy import dsv41_w4a8_check as check
+from deploy import dsv41_w4a8_serve_fixture, rsinfer
 from core.kernels.unit import KernelCatalog
 from deploy.rsinfer import rank_gpus
 from unit.runtime.host import make_platform
 from core.common.ids import HostId, Identity, ProcId
+
+
+def test_serve_smoke_prepares_workspace_before_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text("{}")
+    run = tmp_path / "run"
+
+    def prepare(command: list[str], **kwargs: Any) -> SimpleNamespace:
+        assert command[command.index("--model") + 1] == str(checkpoint)
+        fixture = Path(command[command.index("--out") + 1])
+        assert not fixture.exists()
+        fixture.mkdir()
+        (fixture / "fixture.json").write_text('{"expert":"expert.0"}')
+        return SimpleNamespace(returncode=0)
+
+    def plan(args: argparse.Namespace) -> None:
+        assert args.device == "npu"
+        assert args.served_model_name == "ds1017-smoke"
+        assert args.workspace.parent.parent.parent == run
+        assert Path(args.model).parent == args.workspace.parent
+        assert rsinfer.parse_set(args.set)["dsv41.smoke.checkpoint"] == str(checkpoint)
+        assert rsinfer.parse_set(args.set)["dsv41.smoke.expert"] == "expert.0"
+        raise SystemExit("planned")
+
+    monkeypatch.setattr(rsinfer.subprocess, "run", prepare)
+    monkeypatch.setattr(rsinfer, "plan", plan)
+    with pytest.raises(SystemExit, match="planned"):
+        rsinfer.main(["serve", str(checkpoint), "--dsv41-smoke", "--run", str(run)])
+
+
+def test_fixture_reports_missing_package_checkout(tmp_path: Path) -> None:
+    source = tmp_path / "wrong-checkout"
+    with pytest.raises(ValueError, match="wrong-checkout: missing DS1017 packages.*ds1017"):
+        dsv41_w4a8_serve_fixture.stage_registry(source, tmp_path / "registry")
 
 
 def test_npu_worker_visibility_and_probe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

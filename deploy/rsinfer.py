@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import urllib.error
@@ -773,6 +774,41 @@ class _StartupProgress:
             )
 
 
+def prepare_dsv41_smoke(args: argparse.Namespace, run: Path) -> None:
+    """Prepare the single-expert NPU workspace before entering normal serve."""
+    if (args.workspace is not None or args.source.resolve() != REPO
+            or args.weights or args.tokenizer or args.dummy or args.layers):
+        raise SystemExit("--dsv41-smoke prepares its own model and workspace; pass only the real checkpoint directory")
+    args.device = "npu"
+    if args.tp_size != 1 or len(rank_gpus(args)) != 1:
+        raise SystemExit("--dsv41-smoke requires a single NPU")
+    checkpoint = Path(args.model).resolve()
+    read_config(checkpoint)
+    run.mkdir(parents=True, exist_ok=True)
+    fixture = Path(tempfile.mkdtemp(prefix="dsv41-", dir=run)) / "fixture"
+    print(f"Preparing DSv4.1 smoke (two synthetic layers, one real W4A8 expert) in {fixture}",
+          file=sys.stderr, flush=True)
+    prepare = subprocess.run([
+        sys.executable, str(REPO / "deploy/dsv41_w4a8_serve_fixture.py"),
+        "--model", str(checkpoint), "--out", str(fixture),
+    ], env=env(REPO))
+    if prepare.returncode:
+        raise SystemExit(f"could not prepare DSv4.1 smoke workspace (exit {prepare.returncode}): {fixture}")
+    expert = json.loads((fixture / "fixture.json").read_text())["expert"]
+    args.model = str(fixture / "model")
+    args.workspace = fixture / "workspace"
+    args.served_model_name = args.served_model_name or "ds1017-smoke"
+    args.page_size, args.max_context, args.max_rows, args.token_budget = 4, 64, 1, 32
+    args.disable_radix_cache = True
+    args.set = [
+        "state.kv.pages=64",
+        "state.swa.slots=8",
+        *args.set,
+        "dsv41.smoke.checkpoint=" + json.dumps(str(checkpoint)),
+        "dsv41.smoke.expert=" + json.dumps(expert),
+    ]
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     args.model = args.model or args.model_option
     if not args.model:
@@ -784,6 +820,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if procs:  # its control plane is gone, not what it started: a worker left behind keeps its GPU memory
         raise SystemExit(f"processes {procs} of an earlier engine in {run} are still running: stop them first with "
                          f"rsinfer stop --run {args.run}")
+    if args.dsv41_smoke:
+        prepare_dsv41_smoke(args, run)
     topo, config, tunables, recipe = plan(args)
     command = serve_command(args, topo, config, tunables)
     if args.dry_run:
@@ -1102,6 +1140,8 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     m = s.add_argument_group("model")
     m.add_argument("--weights", type=Path, help="directory of *.safetensors (default: the model directory)")
     m.add_argument("--dummy", action="store_true", help="dummy weights")
+    m.add_argument("--dsv41-smoke", action="store_true",
+                   help="serve a two-layer validation model with one real DSv4.1 W4A8 expert on Ascend")
     m.add_argument("--tokenizer", type=Path, help="tokenizer directory (default: the model directory)")
     m.add_argument("--layers", type=int, default=0, help="keep only the first N decoder layers")
     m.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
