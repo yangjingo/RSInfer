@@ -120,6 +120,13 @@ def test_dense_w8_copies_are_refilled_in_place() -> None:
     names, copies = dense_w8_declarations(index, 20_000)
     assert names == ["lm_head.weight"]
     assert [decl.shape for decl in copies] == [(16, 1152), (16, 8)]
+    attention_pair = [WeightDecl(f"layers.2.attn_hyper_connection.input_mix_weight_{side}.weight", (16, 128), "bf16")
+                      for side in ("down", "up")]
+    assert dense_w8_declarations([*index, *attention_pair], 24_000)[0] == names
+    assert dense_w8_declarations([*index, *attention_pair], 21_000, (2,))[0] == names
+    assert dense_w8_declarations([*index, *attention_pair], 24_000, (2,))[0] == [
+        *names, *(decl.name for decl in attention_pair)
+    ]
 
     def pack(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return (weight.to(torch.uint8), weight[:, ::128].clone())

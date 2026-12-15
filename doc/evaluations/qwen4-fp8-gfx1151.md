@@ -130,7 +130,7 @@ libstrix 使用固定 ROCm 优化镜像，33792 上下文、16 序列、2048 chu
 
 ### 固定前缀精度和设备时间线
 
-RSInfer 和上游 nightly 关闭投机、采用 FP8 KV。对 9 条多语种、代码和长文本提示，以相同 token IDs 构造 45 个固定前缀，长度覆盖 5 至 8199。RSInfer 探针在冷前缀上记录 logits 前八名及 argmax，45 条均有记录，43 条与上游下一 token 完全相同。两条分歧的上游第一、二名相差 0 和 0.375 logit，RSInfer 的两组分差均为 0.125，且互换了前两名。对同一批前缀，libstrix 无投机有 42/45 条下一 token 与 RSInfer 完全相同，另一个分歧为 libstrix 的前两名并列。原始输出见 `parity-upstream-fp8-matched.json`、`parity-strix-nospec.json` 和 `hc-nospec-topk.log`，逐条比对见 `hc-nospec-parity-report.json` 和 `hc-nospec-vs-strix-parity-report.json`。这组比较尚需按 RFC 的同后端重复误差口径确认 G3。
+RSInfer 和上游 nightly 关闭投机、采用 FP8 KV。对 9 条多语种、代码和长文本提示，以相同 token IDs 构造 45 个固定前缀，长度覆盖 5 至 8199。RSInfer 探针在冷前缀上记录 logits 前八名及 argmax，45 条均有记录，43 条与上游下一 token 完全相同。13-token 前缀的上游前两名并列。514-token 前缀上，RSInfer 选中的候选在上游排名第三，落后 0.5 logit，在 libstrix 排名第二，落后 0.375。RSInfer 在这两个分歧位置的前两名分差均为 0.125。对同一批前缀，libstrix 无投机有 42/45 条下一 token 与 RSInfer 完全相同，另一个分歧为 libstrix 的前两名并列。原始输出见 `parity-upstream-fp8-matched.json`、`parity-strix-nospec.json` 和 `hc-nospec-topk.log`，逐条比对见 `hc-nospec-parity-report.json` 和 `hc-nospec-vs-strix-parity-report.json`。这组比较尚需按 RFC 的同后端重复误差口径确认 G3。
 
 RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整 decode 图，保留约 106 MiB。单请求 39 个解码步的 CUDA event 中位数为 30.50 ms 设备时间，步间空隙为 0.054 ms。512-token prefill 的 GPU kernel 时间合计 315.48 ms，MoE 和 GDN 分别为 152.93 ms 和 84.21 ms。2048-token prefill 的 GPU kernel 时间合计 734.08 ms，MoE 和 GDN 分别为 282.93 ms 和 193.28 ms。两次 prefill 的 MoE 中，大头是原 FP8 专家矩阵乘法。探针数据见 `hc-nospec-timing.json`、`hc-nospec-decode-trace.json` 和 `hc-prefill-trace-summary.log`。
 
@@ -140,7 +140,7 @@ RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整
 
 将各场景起始 GPU 温度控制在 61–62°C 后，512/256 C1 的三组为 29.49、23.91、32.18 tok/s，C4 为 72.50、59.23、74.97 tok/s。原实现组运行期间另有容器在同一 GPU 上申请约 5.1 GiB，三组仍存在资源竞争差异。原始记录见 `qsa-temperature.log`、`qsa-temperature-clocks.jsonl` 和 `matrix/qsa-temperature-*/`。
 
-独立候选工作区合并了解码投影，在 prefill 保留原 GEMM 形状，融合 Q/K 归一化与 RoPE，并在至少 512 行的 prefill 合并相邻层的 HC 残差与归一化。无投机实测 512、2048、8192 输入的 C1 冷 prefill 吞吐分别为 1,594.60、2,833.79、2,657.49 tok/s。512/256 的 C1、C4 为 21.94、76.27 tok/s，8192/256 C1 为 23.73 tok/s。45 个固定前缀有 44 个与上游下一 token 一致，43 个与 libstrix 一致。分歧均为前两名互换，上游参考分差最大为 0.375 logit。探针确认使用 `rocm.attn.qk_norm_rope_gate@1`，撤回探针后恢复前缀缓存及五档必需图。原始数据见 `matrix/phased-qsa-nospec/`、`phased-qsa-nospec-parity-report.json` 和 `phased-qsa-nospec-vs-strix-parity-report.json`。
+独立候选工作区合并了解码投影，在 prefill 保留原 GEMM 形状，融合 Q/K 归一化与 RoPE，并在至少 512 行的 prefill 合并相邻层的 HC 残差与归一化。无投机实测 512、2048、8192 输入的 C1 冷 prefill 吞吐分别为 1,594.60、2,833.79、2,657.49 tok/s。512/256 的 C1、C4 为 21.94、76.27 tok/s，8192/256 C1 为 23.73 tok/s。45 个固定前缀有 44 个与上游下一 token 一致，43 个与 libstrix 一致。514-token 前缀的分歧与早期布局相同，libstrix 另有一个并列候选分歧。探针确认使用 `rocm.attn.qk_norm_rope_gate@1`，撤回探针后恢复前缀缓存及五档必需图。原始数据见 `matrix/phased-qsa-nospec/`、`phased-qsa-nospec-parity-report.json` 和 `phased-qsa-nospec-vs-strix-parity-report.json`。
 
 同一候选的 MTP=2 在 512/256 的 C1、C4、C16 分别达到 49.47、92.72、180.62 tok/s。libstrix 的对应结果为 51.24、104.60、168.68 tok/s。C1 的 TTFT p50 和 TPOT p95 分别为对照的 1.30 和 1.07 倍，C16 的 TTFT p50 为 1.27 倍。8192/256 C1 为 31.67 tok/s，对照为 35.90 tok/s。六项筛查的输出长度均符合约定，五档 verify、draft 图和 greedy verify 已核实。原始数据见 `matrix/phased-qsa-mtp2/` 和 `phased-qsa-mtp2-plan.log`。
 
@@ -154,9 +154,75 @@ QSA 解码选择按可见块数选用 1024、4096 或完整容量的 tile，在�
 
 合入上述布局后，从空工作区安装的 ROCm 模型包通过四道包门禁和 10 套测试，框架 Pyright 无错误，610 项测试通过。独立 CPU 四层 checkpoint 的无投机与 MTP=2 各完成三条串行、三条并发请求和流式取消后重试。两种模式返回相同的贪心文本。实测日志为 `amd-capacity-final-verification.log` 和 `amd-capacity-cpu-smoke.log`。
 
+### 对齐主机 PLE 和 KV 容量后的完整矩阵
+
+提交 `6835ab8` 在最终安装工作区使用主机 pinned PLE、BF16 转置副本、2 GiB W8 投影配额、FP8 KV 和 BF16 索引。无投机分配 20,992 页，MTP=2 分配 14,572 页，均为 64-token 页。上限为 33792 上下文、16 并发、2048 chunk budget。`core.state.holder` 打印预算估算，实际逻辑容量由启动时的 `state.kv.pages` 决定。
+
+无投机的 25 项均成功返回约定 token 数，五档必需图已核实。与同为无投机的上游 vLLM ROCm 相比，输入吞吐为 3.16–6.07 倍，输出吞吐为 2.19–4.84 倍，25 项的吞吐、TTFT 和 TPOT 数值均达线。上游估算 KV 容量为 2,155,929 token，实际 G4 的等容量对测采用 libstrix。
+
+对 libstrix 的 25 项中，有 4 项同时通过吞吐、TTFT 和 TPOT 数值线，分别为 8K 冷 prefill 的 C1、C4、C8，以及 8192/256 C16。采样中有 18 项观测到基准服务以外的 KFD 内存分配。系统 GTT 峰值为 75.81 GiB，GPU 温度峰值为 96°C。原始数据见 `matrix/amd-capacity-acceptance-nospec/`、`amd-capacity-acceptance-nospec-sensors.jsonl` 和 `amd-capacity-acceptance-nospec-contention.json`。
+
+| 无投机场景 | RSInfer tok/s | libstrix tok/s | TTFT p95 比值 | TPOT p95 比值 |
+| --- | ---: | ---: | ---: | ---: |
+| 512/256 C1 输出 | 32.70 | 40.07 | 1.17× | 1.07× |
+| 512/256 C16 输出 | 145.23 | 172.65 | 1.25× | 1.20× |
+| 8192/1 C1 输入 | 2,796.75 | 2,128.94 | 0.76× | — |
+| 8192/256 C16 输出 | 52.37 | 50.82 | 0.91× | 1.03× |
+| 32768/1 C4 输入 | 2,385.25 | 2,648.43 | 1.17× | — |
+| 32768/256 C4 输出 | 16.03 | 16.49 | 1.03× | 1.58× |
+
+MTP=2 的 25 项也均成功返回约定 token 数，五档 verify、draft 图和 greedy verify 已核实。与 libstrix MTP=2 相比，有 4 项同时通过吞吐和延迟数值线，分别是 32K 冷 prefill 的 C1、C4，8192/256 C16，以及 32768/256 C1。20 项采样中观测到基准服务以外的 KFD 内存分配。系统 GTT 峰值为 78.73 GiB，GPU 温度峰值为 97°C。原始数据见 `matrix/amd-capacity-acceptance-mtp2/`、`amd-capacity-acceptance-mtp2-plan.log` 和 `amd-capacity-acceptance-mtp2-contention.json`。
+
+| MTP=2 场景 | RSInfer tok/s | libstrix tok/s | TTFT p95 比值 | TPOT p95 比值 |
+| --- | ---: | ---: | ---: | ---: |
+| 512/256 C1 输出 | 47.48 | 51.24 | 0.76× | 1.19× |
+| 512/256 C4 输出 | 98.21 | 104.60 | 1.14× | 1.22× |
+| 512/256 C16 输出 | 162.07 | 168.68 | 0.89× | 0.97× |
+| 8192/256 C16 输出 | 57.00 | 51.27 | 0.80× | 1.02× |
+| 32768/1 C4 输入 | 2,470.38 | 2,391.31 | 1.01× | — |
+| 32768/256 C1 输出 | 13.08 | 11.74 | 0.80× | 0.71× |
+| 32768/256 C4 输出 | 16.55 | 16.21 | 0.90× | 1.24× |
+
+两套对测各完成 25 项，G4 整体仍有差距。短输入 prefill 与请求级尾延迟是主要差距，32K 四并发的输出吞吐达到数值线，逐 token 延迟仍高。逐场景结果见 `amd-capacity-acceptance-{nospec,mtp2}-vs-strix.md`，无投机上游对照见 `amd-capacity-acceptance-nospec-vs-upstream.md`。
+
+同配置补测了 MTP=2 的两项短解码，两组采样均未观测到其他 KFD 分配达到 64 MiB。2048/256 C1 为 42.81 tok/s，对照为 51.24 tok/s，首轮矩阵为 34.37 tok/s。512/256 C16 为 183.81 tok/s，对照为 168.68 tok/s，TTFT p50 约为对照的 1.06 倍。补测原始数据见 `matrix/amd-capacity-repeat-mtp2/` 和 `amd-capacity-repeat-mtp2-contention.json`。
+
+### 上游参考的重复漂移
+
+固定上游 digest、FP8 KV、33792/16/2048 并关闭前缀缓存。对同一组 45 个前缀，第二轮串行有 45/45 条下一 token 与第一轮一致，16 并发混合请求有 43/45 条一致。混合组的分歧发生在 514 和 512 个 token 的两个前缀。514-token 前缀的冒号候选在串行组落后 0.5 logit，混合组领先 0.125。512-token 前缀中，候选对的分差从 0.1875 反向变为 0.125。最终复拍以第一轮串行为基准，按同一前缀的同一对 token 比较分数差，并检查替代候选是否在参考复测中成为首选。原始记录见 `upstream-fp8-repeat-reference-drift.json`。
+
+最终无投机与 MTP=2 配置各覆盖 45 条固定前缀，各有 44 条与参考串行首选完全相同。两组唯一的替代首选都出现在同一个 512-token 前缀，候选领先 0.125 logit，与上游混合并发复测的候选及分差一致。两组的这一差异均落在冻结的候选对漂移界内。原始比较和逐候选评分见 `amd-capacity-parity-{nospec,mtp2}-parity-report.json`、`amd-capacity-parity-{nospec,mtp2}-grade.json`。
+
+在独立的 MTP=2 诊断请求中，512/256 C1 的 424 个验证步里，推进 1、2、3 枚 token 的次数分别为 84、72、268，平均推进 2.434 枚。C4 的 1,713 个验证步平均推进 2.407 枚。两组草稿接受率分别为 71.7% 和 70.3%。诊断探针已经撤回，前缀缓存和五档 verify、draft 图已恢复。原始数据见 `amd-capacity-parity-mtp2-i512-o256-c{1,4}-hist.log` 及 `amd-capacity-parity-mtp2-rollback-plan.log`。
+
+最终 MTP=2 配置复验逐出时将 KV 页数设为 2800。两条共享 8193 个 token 的提示均从位置 8192 续算，施加 28 条独立的 8K 请求后，第一条重试回到位置 0，第二条复用重新建立的 8192 检查点。第一条的第 8 个输出 token 在两轮生成中出现分歧，第二条的 16 个输出 token 相同。将分歧前的实际历史固定为 8207 个 token 后，缓存命中和关闭缓存的下一 token、前八名及分数逐值相同。探针撤回后核实了前缀缓存和五档 verify、draft 图。原始数据见 `amd-final-prefix-mtp2-{requests,positions}.log`、`amd-final-prefix-margin-{hit,cold}-topk.json` 和 `amd-final-prefix-margin-rollback-plan.log`。
+
+### XDNA 与 GPU prefill 预算复测
+
+本机内核 `7.0.0-48-generic` 的 `/dev/accel/accel0` 可在 libstrix 镜像内打开。自动配置启动日志选择了 `banks3`，使用约 2.24 GiB pinned 内存。两组均用同一镜像、官方 FP8、MTP=2、主机 PLE、FP8 KV，33792 上下文、4 序列和 4096 prefill token budget，只切换 libstrix 的 NPU 开关。以下为 C1 冷 prefill 的中位数。
+
+| 输入 | 启用 NPU，tok/s | 关闭 NPU，tok/s |
+| --- | ---: | ---: |
+| 512 | 2,152.11 | 2,172.64 |
+| 2,048 | 3,323.70 | 3,237.68 |
+| 8,192 | 3,195.81 | 3,169.42 |
+| 32,768 | 2,904.02 | 2,895.64 |
+
+8K 和 32K 的同预算结果相差约 0.8% 和 0.3%。GPU-only 组把预算从主矩阵的 2048 提到 4096 后，8K C1 从 2,697.19 增到 3,169.42 tok/s，32K C1 从 2,478.37 增到 2,895.64 tok/s。主矩阵保留 2048 同口径对照，可复现的 4096 配方另作端到端目标。原始数据见 `matrix/strix-npu-screen/`、`matrix/strix-npu-screen-gpu-control/` 和两次容器日志。
+
+RSInfer 在主矩阵配置上单独把 prefill 预算提高到 4096。512、2K、8K、32K 的 MTP=2 单请求冷 prefill 分别为 1,692.16、2,849.63、3,010.97、2,695.29 tok/s。8K、32K 为 libstrix 同预算 GPU-only 吞吐的 95% 和 93%。该筛查覆盖四条单请求负载，16 路完整矩阵仍用 2048 预算。原始数据见 `matrix/amd-capacity-budget4096-mtp2/` 和 `amd-capacity-budget4096-mtp2-vs-strix.md`。
+
+### 小批量解码的跨层 HC 融合
+
+同一引擎、同一 3 GiB W8 配额内，先运行原路径，再热切换到跨层 HC W8 融合，最后切回原路径。512/256 MTP=2 C1 的输出吞吐为 47.34、50.75、47.31 tok/s。候选 512/256 C4 和 8192/256 C1 为 102.15、34.57 tok/s，对照为 94.04、32.51 tok/s。候选的 C1 吞吐接近 libstrix，部分 TTFT 和 TPOT 仍有差距。每次切换均确认五档必需 verify 和 draft 图。原始数据见 `matrix/amd-hc-decode-mtp2-{control,candidate,control-replay}/` 和 `amd-hc-decode-mtp2-pair.log`。
+
+合入默认关闭的启动选项后，从干净工作区冷启动的 MTP=2 配方复现了 512/256 C1 的 50.75 tok/s，8192/256 C1 为 34.64 tok/s，均录制五档 verify 和 draft 图。关闭新选项时，2 GiB 和 3 GiB 的投影副本声明均与主矩阵版本逐项一致。最终 Pyright 无错误，610 项框架测试和 10 套包测试通过。GPU 冷启动与首轮全量测试并行时有一项 TCP 测试超时，单项及全量复跑均通过。原始记录见 `matrix/amd-hc-final-mtp2/` 和 `amd-hc-final-verification.log`。
+
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
 ## 手动启动
+
+从干净工作区按本节的 4K、4 序列、256 token budget 配方冷启动，无投机和 MTP=2 均完成四条串行、四条并发请求，各返回 16 个 token。两次均核实 BF16 KV、必需图 `[1, 2, 4]` 与空 `reason`，MTP=2 的 verify 和 draft 图均启用。四条串行请求中，MTP=2 与无投机有三条文本完全一致，中文提示首次分歧是第 12 个输出 token 的句号与逗号。英中文提示在不同并发形状下也有分歧，需结合固定前缀候选分数判断 G3。原始数据见 `amd-manual-bf16-smoke.log`、`amd-manual-bf16-*-plan.log` 和 `amd-manual-bf16-*-requests.json`。
 
 以下命令在固定的 RSInfer ROCm 优化镜像内执行。将仓库、固定版本的通用包仓库和官方权重目录挂进容器，并传入 `/dev/kfd`、`/dev/dri` 与 `--ipc=host`。环境变量 `RSINFER_PACKAGE_REGISTRY` 指向通用包仓库的 `packages/`，`QWEN4_FP8_DIR` 指向容器内的权重目录。工程测试使用本机回环绑定的宿主机端口转发。
 
@@ -179,6 +245,8 @@ python deploy/rsinfer.py serve "$QWEN4_FP8_DIR" \
 32K 输入、16 并发的矩阵复测使用 `--max-context 33792 --max-rows 16 --max-slots 88 --token-budget 2048 --set state.kv.pages=2800 --mem-fraction 0.78`，图桶改为 `--graph-buckets 1 2 4 8 16`，并使用上一段的 FP8 KV 和运行时投影配置。请求上限按总上下文计算，33792 为 32768 输入和 256 输出留有余量。
 
 同容量的 GPU-only 对照在 32K 矩阵配置上设置 `--set model.qwen4_ple_host=true`，内存配额设为 `--mem-fraction 0.70`，W8 投影副本上限设为 `--set model.qwen4_dense_w8_bytes=2147483648`。无投机使用 `--set state.kv.pages=20992`，MTP=2 使用 `--set state.kv.pages=14572`，分别与 libstrix 的 1,343,523 和 932,659 个估算 KV token 对齐到一个 64-token 页内。`model.qwen4_ple_host` 与 `model.qwen4_prefill_kmajor` 均是默认关闭的启动配置。启用可选 BF16 转置副本时追加 `--set model.qwen4_prefill_kmajor=true`。
+
+复测小批量 HC 融合时，追加 `--set model.qwen4_decode_hc_w8=true`，把 W8 配额设为 `--set model.qwen4_dense_w8_bytes=3221225472`。该启动选项使用剩余配额为可合并的 attention HC 投影建立成对副本，在最多八个执行行时使用融合路径。主矩阵和默认手动启动配方关闭该选项。
 
 启动后检查 `host-a/snapshots/.run/worker-*/log` 最后一条 `core.plan:`，`cuda_graph.buckets` 应为 `[1, 2, 4]` 且 `reason` 为空。以下使用固定 prompt 样本检查实际请求后再测并发。
 

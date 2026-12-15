@@ -48,7 +48,11 @@ class Qwen4:
         w8_budget = int(config["model.qwen4_dense_w8_bytes"])
         if w8_budget < 0 or (w8_budget and dtype != "bf16"):
             raise ValueError("model.qwen4_dense_w8_bytes must be nonnegative and requires BF16 activations")
-        dense_w8, w8_weights = dense_w8_declarations(weights, w8_budget) if w8_budget else ([], [])
+        decode_hc = bool(config["model.qwen4_decode_hc_w8"] and w8_budget)
+        decode_hc_layers: tuple[int, ...] = ()
+        if decode_hc:
+            decode_hc_layers = tuple(layer for layer in range(1, self.target_layers) if layer not in cfg.ple_layers)
+        dense_w8, w8_weights = dense_w8_declarations(weights, w8_budget, decode_hc_layers) if w8_budget else ([], [])
         kmajor = bool(config["model.qwen4_prefill_kmajor"])
         if kmajor and (dtype != "bf16" or not torch.version.hip):
             raise ValueError("model.qwen4_prefill_kmajor requires ROCm and BF16 activations")
@@ -90,7 +94,7 @@ class Qwen4:
         for kind, store in self.stores.items():
             store.declare([item for item in states if item.kind == kind])
         self.weights.load()
-        self.layer.setup(cfg, text)
+        self.layer.setup(cfg, text, decode_hc=decode_hc)
         if self.draft is not None:
             self.draft.setup(cfg, text)
         self.views = [self.weights.bind(f"layers.{i}.") for i in range(self.target_layers)]

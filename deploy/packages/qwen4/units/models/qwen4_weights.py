@@ -38,22 +38,35 @@ def packed_projections(cfg: Qwen4Config) -> dict[str, tuple[tuple[str, int], ...
     }
 
 
-def dense_w8_declarations(weights: Sequence[WeightDecl], byte_budget: int) -> tuple[list[str], list[WeightDecl]]:
+def dense_w8_declarations(weights: Sequence[WeightDecl], byte_budget: int,
+                         decode_hc_layers: Sequence[int] = ()) -> tuple[list[str], list[WeightDecl]]:
     """Reserve off-stride uint8 codes and separate 128-element group scales for the largest projections."""
-    candidates = (d for d in weights if d.format == "bf16" and len(d.shape) == 2
-                  and d.shape[0] >= 16 and d.shape[1] % BLOCK == 0
-                  and not d.name.endswith("embed_tokens.weight")
+    eligible = {d.name: d for d in weights if d.format == "bf16" and len(d.shape) == 2
+                and d.shape[0] >= 16 and d.shape[1] % BLOCK == 0}
+    candidates = (d for d in eligible.values() if not d.name.endswith("embed_tokens.weight")
                   and ("hyper_connection" not in d.name or ".mlp_hyper_connection.input_mix_weight_" in d.name))
+    groups: list[tuple[WeightDecl, ...]] = [
+        (d,) for d in sorted(candidates, key=lambda d: d.shape[0] * d.shape[1], reverse=True)
+    ]
+    for layer in decode_hc_layers:
+        prefix = f"layers.{layer}.attn_hyper_connection.input_mix_weight_"
+        down, up = eligible.get(prefix + "down.weight"), eligible.get(prefix + "up.weight")
+        if down is not None and up is not None:
+            groups.append((down, up))
     names: list[str] = []
     packed: list[WeightDecl] = []
-    for decl in sorted(candidates, key=lambda d: d.shape[0] * d.shape[1], reverse=True):
-        rows, width = decl.shape
-        pitch = width + (128 if width % 1024 == 0 else 0)
-        size = rows * (pitch + 2 * (width // BLOCK))
+    for group in groups:
+        size = 0
+        layouts = []
+        for decl in group:
+            rows, width = decl.shape
+            pitch = width + (128 if width % 1024 == 0 else 0)
+            size += rows * (pitch + 2 * (width // BLOCK))
+            layouts.extend((WeightDecl(decl.name + W8_CODES, (rows, pitch), "u8"),
+                            WeightDecl(decl.name + W8_SCALES, (rows, width // BLOCK), "bf16")))
         if size <= byte_budget:
-            names.append(decl.name)
-            packed.extend((WeightDecl(decl.name + W8_CODES, (rows, pitch), "u8"),
-                           WeightDecl(decl.name + W8_SCALES, (rows, width // BLOCK), "bf16")))
+            names.extend(decl.name for decl in group)
+            packed.extend(layouts)
             byte_budget -= size
     return names, packed
 

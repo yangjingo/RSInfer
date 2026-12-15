@@ -52,8 +52,9 @@ class Layer:
         self.generation = 0
         self.phase = "prefill"
 
-    def setup(self, cfg: Qwen4Config, text: Mapping[str, Any]) -> None:
+    def setup(self, cfg: Qwen4Config, text: Mapping[str, Any], *, decode_hc: bool = False) -> None:
         self.cfg = cfg
+        self.decode_hc = decode_hc
         self._has_gdn = self.gdn is not None and "linear_attention" in cfg.layers
         self.eps = float(text.get("rms_norm_eps", 1e-6))
         self.activation = str(text.get("hidden_act", "silu"))
@@ -161,6 +162,7 @@ class Layer:
             raise RuntimeError("Qwen4 layers ran before prepare")
         mixed = None
         fuse_prefill = self.phase == "prefill" and streams.shape[0] >= 512
+        fuse_decode = self.decode_hc and self.phase != "prefill" and streams.shape[0] <= 8
         for offset, weights in enumerate(layers):
             layer = first + offset
             if layer in self.cfg.ple_layers:
@@ -168,13 +170,15 @@ class Layer:
             x, normed = self._mix(streams, weights, ATTN_HC) if mixed is None else mixed
             streams, normed, output = self._blocks(layer, meta, streams, x, normed, positions, weights)
             next_layer = layer + 1
-            if fuse_prefill and offset + 1 < len(layers) and next_layer not in self.cfg.ple_layers:
-                inject = weights[MLP_HC + "block_inject_weight.weight"]
-                streams, x, normed = self._inject_mix(streams, normed, output, inject, layers[offset + 1], ATTN_HC)
-                mixed = (x, normed)
-            else:
-                streams = self._inject(streams, normed, output, weights, MLP_HC)
-                mixed = None
+            if offset + 1 < len(layers) and next_layer not in self.cfg.ple_layers:
+                following = layers[offset + 1]
+                if fuse_prefill or (fuse_decode and self._mix_copies(following, ATTN_HC) is not None):
+                    inject = weights[MLP_HC + "block_inject_weight.weight"]
+                    streams, x, normed = self._inject_mix(streams, normed, output, inject, following, ATTN_HC)
+                    mixed = (x, normed)
+                    continue
+            streams = self._inject(streams, normed, output, weights, MLP_HC)
+            mixed = None
         return streams
 
     def _blocks(self, layer: int, meta: Metadata, streams: torch.Tensor, x: torch.Tensor, normed: torch.Tensor,
@@ -224,15 +228,21 @@ class Layer:
         return self.kernels(self.phase, "qwen4.hc_inject@1")(
             streams, normed, output, weights[prefix + "block_inject_weight.weight"]).to(streams.dtype)
 
+    def _mix_copies(self, weights: Mapping[str, torch.Tensor], prefix: str
+                    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        down = prefix + "input_mix_weight_down.weight"
+        up = prefix + "input_mix_weight_up.weight"
+        if self.phase != "prefill" and down + W8_CODES in weights and up + W8_CODES in weights:
+            return weights[down + W8_CODES], weights[down + W8_SCALES], weights[up + W8_CODES], weights[up + W8_SCALES]
+        return None
+
     def _inject_mix(self, streams: torch.Tensor, normed: torch.Tensor, output: torch.Tensor, inject: torch.Tensor,
                     weights: Mapping[str, torch.Tensor], prefix: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         down = prefix + "input_mix_weight_down.weight"
         up = prefix + "input_mix_weight_up.weight"
-        w8 = None
-        if self.phase != "prefill" and down + W8_CODES in weights and up + W8_CODES in weights:
-            w8 = (weights[down + W8_CODES], weights[down + W8_SCALES], weights[up + W8_CODES], weights[up + W8_SCALES])
         return self.kernels(self.phase, "qwen4.hc_inject_mix@1")(
-            streams, normed, output, inject, weights[prefix + "hc_norm.weight"], weights[down], weights[up], self.eps, w8)
+            streams, normed, output, inject, weights[prefix + "hc_norm.weight"], weights[down], weights[up], self.eps,
+            self._mix_copies(weights, prefix))
 
     def _moe(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         logits = self.linear(x, weights, "mlp.gate.weight").float()
