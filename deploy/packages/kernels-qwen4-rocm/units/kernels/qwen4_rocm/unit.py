@@ -21,7 +21,7 @@ class Unit:
         from .dense import pack_w8, project
         from .gdn_verify import verify_conv
         from .ops import (StrixMoe, gdn_commit, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill,
-                          gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_mix, hc_norm,
+                          gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_inject_mix, hc_mix, hc_norm,
                           paged_sparse_gqa)
         from .qsa import expand, paged_index_score
 
@@ -40,6 +40,8 @@ class Unit:
              "libstrix ABI 12 and Triton ROCm", True),
             ("qwen4.hc_inject@1", hc_inject, "ops:hc_inject", {"bf16": [1], "hidden": [2048], "streams": [4]},
              "libstrix ABI 12 and Triton ROCm", True),
+            ("qwen4.hc_inject_mix@1", hc_inject_mix, "ops:hc_inject_mix",
+             {"bf16": [1], "hidden": [2048], "streams": [4], "hc_rank": [256]}, "libstrix ABI 12 and Triton ROCm", True),
             ("qwen4.paged_index_score@1", paged_index_score, "qsa:paged_index_score",
              {"bf16": [1], "index_dim": [128], "index_heads": [4]}, "Triton ROCm and libstrix ABI 12", True),
             ("qwen4.qsa_expand@1", expand, "qsa:expand", {"ordered_topk": [1]}, "libstrix ABI 12", True),

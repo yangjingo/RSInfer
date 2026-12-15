@@ -38,7 +38,8 @@ def dense_w8_declarations(weights: Sequence[WeightDecl], byte_budget: int) -> tu
     """Reserve off-stride uint8 codes and separate 128-element group scales for the largest projections."""
     candidates = (d for d in weights if d.format == "bf16" and len(d.shape) == 2
                   and d.shape[0] >= 16 and d.shape[1] % BLOCK == 0
-                  and not d.name.endswith("embed_tokens.weight") and "hyper_connection" not in d.name)
+                  and not d.name.endswith("embed_tokens.weight")
+                  and ("hyper_connection" not in d.name or ".mlp_hyper_connection.input_mix_weight_" in d.name))
     names: list[str] = []
     packed: list[WeightDecl] = []
     for decl in sorted(candidates, key=lambda d: d.shape[0] * d.shape[1], reverse=True):

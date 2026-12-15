@@ -48,6 +48,15 @@ def hc_inject(residual: torch.Tensor, normed: torch.Tensor, output: torch.Tensor
     return (residual.float() + gate.unsqueeze(-1) * output.float().unsqueeze(-2)).to(residual.dtype)
 
 
+def hc_inject_mix(residual: torch.Tensor, normed: torch.Tensor, output: torch.Tensor, inject: torch.Tensor,
+                  norm_weight: torch.Tensor, down: torch.Tensor, up: torch.Tensor, eps: float,
+                  w8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    residual = hc_inject(residual, normed, output, inject)
+    normed = hc_norm(residual, norm_weight, eps)
+    return residual, hc_mix(residual, normed, down, up), normed
+
+
 def ngram_hash(contexts: torch.Tensor, multipliers: torch.Tensor, sizes: torch.Tensor,
                offsets: torch.Tensor, eos: int) -> torch.Tensor:
     """Hash the final token in each right-aligned context; EOS cuts prior history.

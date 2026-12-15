@@ -78,6 +78,8 @@ RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。�
 
 QSA 索引评分在大行数解码图直接访问可见压缩页，在多请求 prefill 按请求调用 HIP kernel。对照 GPU PyTorch 参照，48 行解码的最大绝对分数差为 `1.43e-6`，1068 行混合长度 prefill 为 `2.86e-6`。算子计时分别从 4.44 ms 和 88.78 ms 降至 0.16 ms 和 0.92 ms。相同的五档 MTP 图从 394 MiB 降至 154 MiB。512/256 的 C1、C4、C16 分别为 40.44、82.33、146.28 tok/s，C16 比同语料基线高 8.7%。8192/256 的 C16 从 48.69 提升至 54.78 tok/s，TTFT p95 从 58.78 降至 53.66 秒。原始数据见 `qsa-score-gpu-check.log`、`qsa-score-live-plan.log` 和 `matrix/qsa-score-mtp2-check/`。
 
+HC 融合 attention 残差注入和下一次归一化。低行数解码可复用 W8 配额内为 MLP 混合生成的运行时副本。BF16 算子对照的混合输出逐值一致，W8 的该组最大绝对差为 0.0078125。启用 3 GiB 配额的全模型 MTP 配置实际声明约 2.17 GiB W8 副本。热切换后的 512/256 C1、C4、C16 为 41.18、84.28、171.58 tok/s，8192/256 C4 为 42.89 tok/s。同一组 512/256 C1 的 TTFT p95 从 413 ms 变为 528 ms，C4 的 TPOT p95 从 47.31 ms 变为 53.20 ms。原始数据见 `hc-mix-gpu-check.log` 和 `matrix/hc-qsa-mtp2-check/`。
+
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
 ## 手动启动

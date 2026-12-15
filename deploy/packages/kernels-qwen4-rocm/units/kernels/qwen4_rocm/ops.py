@@ -128,6 +128,30 @@ def hc_inject(residual: torch.Tensor, normed: torch.Tensor, output: torch.Tensor
     return result.reshape_as(residual)
 
 
+def hc_inject_mix(residual: torch.Tensor, normed: torch.Tensor, output: torch.Tensor, inject: torch.Tensor,
+                  norm_weight: torch.Tensor, down: torch.Tensor, up: torch.Tensor, eps: float,
+                  w8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, streams, hidden = residual.shape
+    if not rows:
+        return residual, output, normed
+    logits = dense.linear(normed.flatten(-2), inject)
+    flat = residual.flatten(-2).contiguous()
+    combined, normalized = torch.empty_like(flat), torch.empty_like(flat)
+    if w8 is not None and rows <= 8:
+        down_codes, down_scale, up_codes, up_scale = w8
+        low = down.shape[0]
+        mixed = flat.new_empty((rows, hidden))
+        down_values = flat.new_empty((rows, low))
+        partials = flat.new_empty((streams, rows, low), dtype=torch.float32)
+        torch.ops.strix.hc_dec_mix(combined, normalized, down_values, mixed, partials, flat, output.contiguous(),
+                                  logits, norm_weight, down_codes, down_scale, up_codes, up_scale, eps)
+        return combined.reshape_as(residual), mixed, normalized.reshape_as(residual)
+    torch.ops.strix.hc_combine_norm_bf16(combined, normalized, flat, output.contiguous(), logits, norm_weight, eps, streams)
+    combined, normalized = combined.reshape_as(residual), normalized.reshape_as(residual)
+    return combined, hc_mix(combined, normalized, down, up), normalized
+
+
 def gdn_decode_conv(qkvz: torch.Tensor, ba: torch.Tensor, conv_state: torch.Tensor, weight: torch.Tensor,
                     bias: torch.Tensor | None, slots: torch.Tensor, qkv_dim: int, v_dim: int,
                     heads: int, head_dim: int, activation: str | None

@@ -21,7 +21,7 @@ from models.qwen4_weights import W8_CODES, W8_SCALES
 
 DEFINITIONS = (
     "qwen4.moe_fp8@1", "qwen4.gdn_output_gate@1", "qwen4.linear@1", "qwen4.hc_norm@1", "qwen4.hc_mix@1",
-    "qwen4.hc_inject@1", "qwen4.ngram_hash@1", "qwen4.ple_gate@1",
+    "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1", "qwen4.ple_gate@1",
     "qwen4.paged_index_score@1", "qwen4.qsa_select@1", "qwen4.qsa_expand@1", "qwen4.paged_sparse_gqa@1",
 )
 
@@ -82,7 +82,8 @@ class Layer:
         cfg = self.cfg
         conv_dtype = next(d.tensors["conv"][1] for d in states if "conv" in d.tensors)
         kv_dtype = next((d.tensors["k"][1] for d in states if "k" in d.tensors), "")
-        shape = {"hidden": cfg.hidden, "streams": cfg.hc, "experts": cfg.experts, "intermediate": cfg.intermediate,
+        shape = {"hidden": cfg.hidden, "streams": cfg.hc, "hc_rank": cfg.hc_rank,
+                 "experts": cfg.experts, "intermediate": cfg.intermediate,
                  "heads": cfg.heads, "kv_heads": cfg.kv_heads, "head_dim": cfg.head_dim,
                  "index_dim": cfg.index_dim, "index_heads": cfg.index_heads, "page": self.page, "gdn_v_dim": cfg.gdn_v_dim,
                  "bf16": int(conv_dtype == "bf16"), "kv_native": int(kv_dtype in ("bf16", "u8")),
@@ -159,8 +160,7 @@ class Layer:
             output = self._gdn(layer, meta, x, weights)
         else:
             output = self._qsa(layer, meta, x, positions, weights)
-        streams = self._inject(streams, normed, output, weights, "attn_hyper_connection.")
-        x, normed = self._mix(streams, weights, "mlp_hyper_connection.")
+        streams, x, normed = self._mix_after_attn(streams, normed, output, weights)
         return self._inject(streams, normed, self._moe(x, weights), weights, "mlp_hyper_connection.")
 
     def finish(self, streams: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
@@ -185,6 +185,18 @@ class Layer:
                 weights: Mapping[str, torch.Tensor], prefix: str) -> torch.Tensor:
         return self.kernels(self.phase, "qwen4.hc_inject@1")(
             streams, normed, output, weights[prefix + "block_inject_weight.weight"]).to(streams.dtype)
+
+    def _mix_after_attn(self, streams: torch.Tensor, normed: torch.Tensor, output: torch.Tensor,
+                        weights: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prefix = "mlp_hyper_connection."
+        down = prefix + "input_mix_weight_down.weight"
+        up = prefix + "input_mix_weight_up.weight"
+        w8 = None
+        if self.phase != "prefill" and down + W8_CODES in weights and up + W8_CODES in weights:
+            w8 = (weights[down + W8_CODES], weights[down + W8_SCALES], weights[up + W8_CODES], weights[up + W8_SCALES])
+        return self.kernels(self.phase, "qwen4.hc_inject_mix@1")(
+            streams, normed, output, weights["attn_hyper_connection.block_inject_weight.weight"],
+            weights[prefix + "hc_norm.weight"], weights[down], weights[up], self.eps, w8)
 
     def _moe(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         logits = self.linear(x, weights, "mlp.gate.weight").float()
