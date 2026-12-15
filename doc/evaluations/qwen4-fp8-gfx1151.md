@@ -134,7 +134,15 @@ RSInfer 和上游 nightly 关闭投机、采用 FP8 KV。对 9 条多语种、�
 
 RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整 decode 图，保留约 106 MiB。单请求 39 个解码步的 CUDA event 中位数为 30.50 ms 设备时间，步间空隙为 0.054 ms。512-token prefill 的 GPU kernel 时间合计 315.48 ms，MoE 和 GDN 分别为 152.93 ms 和 84.21 ms。2048-token prefill 的 GPU kernel 时间合计 734.08 ms，MoE 和 GDN 分别为 282.93 ms 和 193.28 ms。两次 prefill 的 MoE 中，大头是原 FP8 专家矩阵乘法。探针数据见 `hc-nospec-timing.json`、`hc-nospec-decode-trace.json` 和 `hc-prefill-trace-summary.log`。
 
-解码 QSA 按可见压缩块做稳定选择，短序列的分数全为零时直接生成顺序 block ID。相同分数按较小 block ID 优先。GPU 测试在 1 行短输入、48 行短输入、混合长度、32K 长输入和含并列分数的输入上逐值对齐 PyTorch，图回放结果也一致。48 行短输入的选择算子从 477 µs 降到 4.65 µs，48 行长输入从 566 µs 降到 313 µs。全模型无投机的 512/256 C1、C4 分别从 27.04、54.96 提到 32.15、75.08 tok/s，C4 TPOT p95 从 82.05 降至 51.71 ms。测试与撤回均核实了五档完整图。原始数据见 `qsa-picker-gpu-check.log` 和 `matrix/qsa-picker-nospec/`。
+解码 QSA 按可见压缩块做稳定选择，短序列的分数全为零时直接生成顺序 block ID。相同分数按较小 block ID 优先。GPU 测试在 1 行短输入、48 行短输入、混合长度、32K 长输入和含并列分数的输入上逐值对齐 PyTorch，图回放结果也一致。48 行短输入的选择算子从 477 µs 降到 4.65 µs，48 行长输入从 566 µs 降到 313 µs。原始数据见 `qsa-picker-gpu-check.log`。
+
+全模型进行了新实现、原实现、新实现的三轮同进程热切换。512/256 C1 的输出吞吐依次为 32.11、31.20、22.25 tok/s，C4 为 74.68、73.00、73.14 tok/s。8192/256 C1 分别为 22.60、17.77、20.46 tok/s。三轮 512/256 C1 的 GPU 温度中位数从 62°C 升到 69°C 和 78°C。每次切换均重录并核实了五档完整图。单请求的波动超过首轮差值，目前可以确认算子收益，全模型的收益需要温度接近的复测。原始数据见 `qsa-recheck-clocks.jsonl` 和 `matrix/qsa-recheck-*/`。
+
+将各场景起始 GPU 温度控制在 61–62°C 后，512/256 C1 的三组为 29.49、23.91、32.18 tok/s，C4 为 72.50、59.23、74.97 tok/s。原实现组运行期间另有容器在同一 GPU 上申请约 5.1 GiB，三组仍存在资源竞争差异。原始记录见 `qsa-temperature.log`、`qsa-temperature-clocks.jsonl` 和 `matrix/qsa-temperature-*/`。
+
+独立候选工作区合并了解码投影，在 prefill 保留原 GEMM 形状，融合 Q/K 归一化与 RoPE，并在至少 512 行的 prefill 合并相邻层的 HC 残差与归一化。无投机实测 512、2048、8192 输入的 C1 冷 prefill 吞吐分别为 1,594.60、2,833.79、2,657.49 tok/s。512/256 的 C1、C4 为 21.94、76.27 tok/s，8192/256 C1 为 23.73 tok/s。45 个固定前缀有 44 个与上游下一 token 一致，43 个与 libstrix 一致。分歧均为前两名互换，上游参考分差最大为 0.375 logit。探针确认使用 `rocm.attn.qk_norm_rope_gate@1`，撤回探针后恢复前缀缓存及五档必需图。原始数据见 `matrix/phased-qsa-nospec/`、`phased-qsa-nospec-parity-report.json` 和 `phased-qsa-nospec-vs-strix-parity-report.json`。
+
+同一候选的 MTP=2 在 512/256 的 C1、C4、C16 分别达到 49.47、92.72、180.62 tok/s。libstrix 的对应结果为 51.24、104.60、168.68 tok/s。C1 的 TTFT p50 和 TPOT p95 分别为对照的 1.30 和 1.07 倍，C16 的 TTFT p50 为 1.27 倍。8192/256 C1 为 31.67 tok/s，对照为 35.90 tok/s。六项筛查的输出长度均符合约定，五档 verify、draft 图和 greedy verify 已核实。原始数据见 `matrix/phased-qsa-mtp2/` 和 `phased-qsa-mtp2-plan.log`。
 
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 

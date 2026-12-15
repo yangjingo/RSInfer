@@ -23,10 +23,12 @@ class Unit:
         from .ops import (StrixMoe, gdn_commit, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill,
                           gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_inject_mix, hc_mix, hc_norm,
                           paged_sparse_gqa)
-        from .qsa import expand, paged_index_score, select
+        from .qsa import expand, paged_index_score, qk_norm_rope, select
 
         catalog = ctx.use("kernels.catalog@1")
         solutions: tuple[tuple[str, KernelFn, str, dict[str, list[int]], str, bool], ...] = (
+            ("attn.qk_norm_rope_gate@1", partial(qk_norm_rope, catalog), "qsa:qk_norm_rope",
+             {"head_dim": [256], "rotary_dim": [64], "fp32": [0]}, "Triton ROCm", True),
             ("qwen4.moe_fp8@1", StrixMoe(strix._C).forward, "ops:StrixMoe.forward",
              {"bf16": [1], "hidden": [2048], "intermediate": [512], "experts": [256]}, "libstrix ABI 12", True),
             ("qwen4.gdn_output_gate@1", gdn_output_gate, "ops:gdn_output_gate", {"bf16": [1], "gdn_v_dim": [128]},

@@ -68,20 +68,21 @@ def test_checkpoint_slices_use_bit_preserving_fp8() -> None:
     dtypes = {"bf16": torch.bfloat16, "f32": torch.float32, "i64": torch.int64, "u8": torch.uint8}
     buffers = {d.name: torch.zeros(d.shape, dtype=dtypes[d.format]) for d in decls}
     inputs = []
+    marker = {"in_proj_b": 2, "in_proj_a": 3, "q_proj": 4, "k_proj": 5, "v_proj": 6, "index_qk_proj": 7}
     for source, destination in loader.sources.items():
         target = destination.view(buffers)
         if target.dtype == torch.uint8:
             value = torch.full(target.shape, float((destination.start or 0) + 1)).to(torch.float8_e4m3fn)
-        elif source.endswith((".in_proj_b.weight", ".in_proj_a.weight")):
-            value = torch.full_like(target, 2 if source.endswith(".in_proj_b.weight") else 3)
         else:
-            value = torch.ones_like(target)
+            value = torch.full_like(target, marker.get(source.split(".")[-2], 1))
         inputs.append((source, value))
     assert loader.load_weights(inputs, buffers) == buffers.keys()
     fused = buffers["layers.0.mlp.experts.gate_up_proj.weight"].view(torch.float8_e4m3fn).float()
     torch.testing.assert_close(fused[:, 0, 0], torch.tensor([1.0, 2.0]))
-    ba = buffers["layers.0.linear_attn.in_proj_ba.weight"]
+    ba = buffers["layers.0.linear_attn.in_proj_qkvzba.weight"][-2 * cfg.gdn_v_heads:]
     torch.testing.assert_close(ba[:, 0].float(), torch.tensor([2.0, 2.0, 3.0, 3.0]))
+    qkv_index = buffers["layers.1.self_attn.qkv_index_proj.weight"]
+    torch.testing.assert_close(qkv_index[:, 0].float(), torch.tensor([4.] * 16 + [5.] * 4 + [6.] * 4 + [7.] * 20))
     table = buffers["layers.1.ple.ple_embedding.ngram_embedding.weight"].view(torch.float8_e4m3fn).float()
     expected = torch.tensor([1.0, 12.0, 23.0, 23.0]).to(torch.float8_e4m3fn).float()
     torch.testing.assert_close(table[[0, 11, 22, 31], 0], expected)
@@ -207,5 +208,8 @@ def test_mtp_uses_the_official_draft_tensors_and_paged_index_history() -> None:
     weights = weight_declarations(draft, layouts, "bf16", speculative=True)
     loader = CheckpointLoader(draft, weights, layouts, speculative=True)
     assert loader.wants_weight("mtp.fc_embedding.weight")
-    assert loader.sources["mtp.layers.0.self_attn.v_proj.weight"].name == "layers.40.self_attn.kv_proj.weight"
+    v_proj = loader.sources["mtp.layers.0.self_attn.v_proj.weight"]
+    assert v_proj.name == "layers.40.self_attn.qkv_index_proj.weight"
+    q_width, kv_width = 2 * target.heads * target.head_dim, target.kv_heads * target.head_dim
+    assert v_proj.rows == (q_width + kv_width, q_width + 2 * kv_width)
     assert loader.sources["mtp.layers.0.mlp.experts.0.gate_proj.weight"].start == 0

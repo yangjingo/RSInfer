@@ -126,8 +126,7 @@ class Qwen4:
         self._refresh_weights()
         hidden = self.embedding.embed(input_ids, self.output_weights["embed_tokens.weight"])
         hidden = hidden[:, None, :].expand(-1, self.cfg.hc, -1)
-        for index, weights in enumerate(self.layer_weights):
-            hidden = self.layer.forward(index, hidden, positions, input_ids, weights)
+        hidden = self.layer.forward_stack(hidden, positions, input_ids, self.layer_weights)
         return self.layer.finish(hidden[last_index], self.mixer_weights), hidden.flatten(-2)
 
     def draft_forward(self, input_ids: torch.Tensor, positions: torch.Tensor, hidden: torch.Tensor,

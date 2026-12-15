@@ -24,6 +24,8 @@ DEFINITIONS = (
     "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1", "qwen4.ple_gate@1",
     "qwen4.paged_index_score@1", "qwen4.qsa_select@1", "qwen4.qsa_expand@1", "qwen4.paged_sparse_gqa@1",
 )
+ATTN_HC = "attn_hyper_connection."
+MLP_HC = "mlp_hyper_connection."
 
 
 @dataclass(frozen=True)
@@ -150,18 +152,41 @@ class Layer:
 
     def forward(self, layer: int, streams: torch.Tensor, positions: torch.Tensor, input_ids: torch.Tensor,
                 weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        return self.forward_stack(streams, positions, input_ids, (weights,), layer)
+
+    def forward_stack(self, streams: torch.Tensor, positions: torch.Tensor, input_ids: torch.Tensor,
+                      layers: Sequence[Mapping[str, torch.Tensor]], first: int = 0) -> torch.Tensor:
         meta = self.metadata
         if meta is None:
             raise RuntimeError("Qwen4 layers ran before prepare")
-        if layer in self.cfg.ple_layers:
-            streams = self._ple(layer, meta, streams, input_ids, weights)
-        x, normed = self._mix(streams, weights, "attn_hyper_connection.")
+        mixed = None
+        fuse_prefill = self.phase == "prefill" and streams.shape[0] >= 512
+        for offset, weights in enumerate(layers):
+            layer = first + offset
+            if layer in self.cfg.ple_layers:
+                streams = self._ple(layer, meta, streams, input_ids, weights)
+            x, normed = self._mix(streams, weights, ATTN_HC) if mixed is None else mixed
+            streams, normed, output = self._blocks(layer, meta, streams, x, normed, positions, weights)
+            next_layer = layer + 1
+            if fuse_prefill and offset + 1 < len(layers) and next_layer not in self.cfg.ple_layers:
+                inject = weights[MLP_HC + "block_inject_weight.weight"]
+                streams, x, normed = self._inject_mix(streams, normed, output, inject, layers[offset + 1], ATTN_HC)
+                mixed = (x, normed)
+            else:
+                streams = self._inject(streams, normed, output, weights, MLP_HC)
+                mixed = None
+        return streams
+
+    def _blocks(self, layer: int, meta: Metadata, streams: torch.Tensor, x: torch.Tensor, normed: torch.Tensor,
+                positions: torch.Tensor, weights: Mapping[str, torch.Tensor]
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cfg.layers[layer] == "linear_attention":
             output = self._gdn(layer, meta, x, weights)
         else:
             output = self._qsa(layer, meta, x, positions, weights)
-        streams, x, normed = self._mix_after_attn(streams, normed, output, weights)
-        return self._inject(streams, normed, self._moe(x, weights), weights, "mlp_hyper_connection.")
+        inject = weights[ATTN_HC + "block_inject_weight.weight"]
+        streams, x, normed = self._inject_mix(streams, normed, output, inject, weights, MLP_HC)
+        return streams, normed, self._moe(x, weights)
 
     def finish(self, streams: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         return self._mix(streams, weights, "")[0]
@@ -170,6 +195,14 @@ class Layer:
         codes = weights.get(name + W8_CODES) if self.phase != "prefill" else None
         scales = weights.get(name + W8_SCALES) if codes is not None else None
         return self.kernels(self.phase, "qwen4.linear@1")(x, weights[name], codes, scales)
+
+    def _project_parts(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor], name: str,
+                       widths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
+        if self.phase == "prefill":
+            # Keep the original GEMM shapes while sharing one weight allocation.
+            linear = self.kernels(self.phase, "qwen4.linear@1")
+            return tuple(linear(x, part, None, None) for part in weights[name].split(widths, dim=0))
+        return self.linear(x, weights, name).split(widths, dim=-1)
 
     def _group_norm(self, streams: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self.kernels(self.phase, "qwen4.hc_norm@1")(streams, weight, self.eps)
@@ -186,17 +219,15 @@ class Layer:
         return self.kernels(self.phase, "qwen4.hc_inject@1")(
             streams, normed, output, weights[prefix + "block_inject_weight.weight"]).to(streams.dtype)
 
-    def _mix_after_attn(self, streams: torch.Tensor, normed: torch.Tensor, output: torch.Tensor,
-                        weights: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        prefix = "mlp_hyper_connection."
+    def _inject_mix(self, streams: torch.Tensor, normed: torch.Tensor, output: torch.Tensor, inject: torch.Tensor,
+                    weights: Mapping[str, torch.Tensor], prefix: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         down = prefix + "input_mix_weight_down.weight"
         up = prefix + "input_mix_weight_up.weight"
         w8 = None
         if self.phase != "prefill" and down + W8_CODES in weights and up + W8_CODES in weights:
             w8 = (weights[down + W8_CODES], weights[down + W8_SCALES], weights[up + W8_CODES], weights[up + W8_SCALES])
         return self.kernels(self.phase, "qwen4.hc_inject_mix@1")(
-            streams, normed, output, weights["attn_hyper_connection.block_inject_weight.weight"],
-            weights[prefix + "hc_norm.weight"], weights[down], weights[up], self.eps, w8)
+            streams, normed, output, inject, weights[prefix + "hc_norm.weight"], weights[down], weights[up], self.eps, w8)
 
     def _moe(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         logits = self.linear(x, weights, "mlp.gate.weight").float()
@@ -216,8 +247,8 @@ class Layer:
         if self.gdn is None:
             raise RuntimeError("The Qwen4 draft layer uses QSA")
         cfg, p = self.cfg, "linear_attn."
-        qkvz = self.linear(x, weights, p + "in_proj_qkvz.weight")
-        ba = self.linear(x, weights, p + "in_proj_ba.weight")
+        qkvz_width = cfg.conv_channels + cfg.gdn_v_heads * cfg.gdn_v_dim
+        qkvz, ba = self._project_parts(x, weights, p + "in_proj_qkvzba.weight", (qkvz_width, 2 * cfg.gdn_v_heads))
         conv_weight = weights[p + "conv1d.weight"].squeeze(1)
         a_log, dt_bias = weights[p + "A_log"], weights[p + "dt_bias"]
         prefill = None
@@ -230,7 +261,7 @@ class Layer:
                                        cfg.gdn_k_heads, cfg.gdn_v_heads, cfg.gdn_k_dim, cfg.gdn_v_dim)
         out, z = prefill
         normed = self.kernels(self.phase, "qwen4.gdn_output_gate@1")(
-            out.reshape(-1, cfg.gdn_v_dim), z.reshape(-1, cfg.gdn_v_dim), weights[p + "norm.weight"], self.eps)
+            out.squeeze(0), z, weights[p + "norm.weight"], self.eps)
         return self.linear(normed.reshape(x.shape[0], cfg.gdn_v_heads * cfg.gdn_v_dim), weights, p + "out_proj.weight")
 
     def _index_rope(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -251,15 +282,16 @@ class Layer:
              weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         cfg, p = self.cfg, "self_attn."
         pool = self.kv.bind(layer).buffers()
-        q_gate = self.linear(x, weights, p + "q_proj.weight")
-        k, v = self.linear(x, weights, p + "kv_proj.weight").chunk(2, dim=-1)
+        kv_width = cfg.kv_heads * cfg.head_dim
+        widths = (2 * cfg.heads * cfg.head_dim, 2 * kv_width, (cfg.index_heads + 1) * cfg.index_dim)
+        q_gate, kv, projected = self._project_parts(x, weights, p + "qkv_index_proj.weight", widths)
+        k, v = kv.chunk(2, dim=-1)
         q, key, gate = self.rope.qk_norm_rope_gate(positions, q_gate, k, weights[p + "q_norm.weight"],
             weights[p + "k_norm.weight"], self.eps, cfg.heads, cfg.kv_heads, cfg.head_dim, self.rotary_dim,
             self.max_context, self.theta, True)
         pool["k"][meta.write_slots] = self._kv_values(key, pool["k"])
         pool["v"][meta.write_slots] = self._kv_values(v, pool["v"])
         p += "indexer."
-        projected = self.linear(x, weights, p + "index_qk_proj.weight")
         raw = projected[:, -cfg.index_dim:]
         paged_history = pool.get("index_raw")
         history = self.slots.bind(layer).buffers()["index_history"] if paged_history is None else None

@@ -26,10 +26,13 @@ def padded_columns(width: int) -> int:
 
 def packed_projections(cfg: Qwen4Config) -> dict[str, tuple[tuple[str, int], ...]]:
     """The row ranges of projections that share the same input."""
+    q = cfg.heads * cfg.head_dim
+    kv = cfg.kv_heads * cfg.head_dim
     return {
-        "in_proj_qkvz": (("in_proj_qkv", cfg.conv_channels), ("in_proj_z", cfg.gdn_v_heads * cfg.gdn_v_dim)),
-        "in_proj_ba": (("in_proj_b", cfg.gdn_v_heads), ("in_proj_a", cfg.gdn_v_heads)),
-        "kv_proj": (("k_proj", cfg.kv_heads * cfg.head_dim), ("v_proj", cfg.kv_heads * cfg.head_dim)),
+        "in_proj_qkvzba": (("in_proj_qkv", cfg.conv_channels), ("in_proj_z", cfg.gdn_v_heads * cfg.gdn_v_dim),
+                           ("in_proj_b", cfg.gdn_v_heads), ("in_proj_a", cfg.gdn_v_heads)),
+        "qkv_index_proj": (("q_proj", 2 * q), ("k_proj", kv), ("v_proj", kv),
+                           ("indexer.index_qk_proj", (cfg.index_heads + 1) * cfg.index_dim)),
         "gate_up_proj": (("gate_proj", cfg.shared_intermediate), ("up_proj", cfg.shared_intermediate)),
     }
 
@@ -129,8 +132,7 @@ def declarations(cfg: Qwen4Config, ple: Mapping[int, PLELayout], dtype: str, spe
         if kind == "linear_attention":
             p = prefix + "linear_attn."
             vd = cfg.gdn_v_heads * cfg.gdn_v_dim
-            add_projection(p, "in_proj_qkvz")
-            add_projection(p, "in_proj_ba")
+            add_projection(p, "in_proj_qkvzba")
             for key in ("A_log", "dt_bias"):
                 add(p + key, cfg.gdn_v_heads)
             add(p + "conv1d.weight", cfg.conv_channels, 1, cfg.gdn_conv)
@@ -139,12 +141,10 @@ def declarations(cfg: Qwen4Config, ple: Mapping[int, PLELayout], dtype: str, spe
         else:
             p = prefix + "self_attn."
             q = cfg.heads * cfg.head_dim
-            add(p + "q_proj.weight", 2 * q, hidden)
-            add_projection(p, "kv_proj")
+            add_projection(p, "qkv_index_proj")
             add(p + "o_proj.weight", hidden, q)
             add(p + "q_norm.weight", cfg.head_dim)
             add(p + "k_norm.weight", cfg.head_dim)
-            add(p + "indexer.index_qk_proj.weight", (cfg.index_heads + 1) * cfg.index_dim, hidden)
             add(p + "indexer.q_layernorm.weight", cfg.index_dim)
             add(p + "indexer.k_layernorm.weight", cfg.index_dim)
         p = prefix + "mlp."

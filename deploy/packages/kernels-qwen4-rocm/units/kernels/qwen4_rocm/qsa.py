@@ -7,6 +7,70 @@ import triton.language as tl
 
 
 @triton.jit
+def _normalize_rope(values, weight, cache, location, channel, width: tl.constexpr,
+                    rotary_dim: tl.constexpr, eps: tl.constexpr):
+    inverse_rms = tl.rsqrt(tl.sum(values * values, axis=0) / width + eps)
+    normalized = (values * inverse_rms * (1.0 + weight)).to(tl.bfloat16).to(tl.float32)
+    half: tl.constexpr = rotary_dim // 2
+    rotated = channel < rotary_dim
+    paired = tl.where(rotated, (channel + half) % rotary_dim, channel)
+    other = tl.gather(normalized, paired, axis=0)
+    frequency = channel % half
+    cosine = tl.load(cache + location + frequency, rotated, 0).to(tl.bfloat16).to(tl.float32)
+    sine = tl.load(cache + location + frequency + half, rotated, 0).to(tl.bfloat16).to(tl.float32)
+    # Preserve the rounding at each BF16 product, as in the separate RoPE operations.
+    first = (normalized * cosine).to(tl.bfloat16).to(tl.float32)
+    second = (other * sine).to(tl.bfloat16).to(tl.float32)
+    return tl.where(rotated, first + tl.where(channel < half, -second, second), normalized)
+
+
+@triton.jit
+def _qk_rope(q_gate, keys, q_weight, k_weight, cache, positions, queries, key_out, gate_out,
+             q_stride: tl.constexpr, k_stride: tl.constexpr, cache_stride: tl.constexpr,
+             q_heads: tl.constexpr, kv_heads: tl.constexpr, width: tl.constexpr,
+             rotary_dim: tl.constexpr, eps: tl.constexpr):
+    slot = tl.program_id(0)
+    token = slot // (q_heads + kv_heads)
+    head = slot % (q_heads + kv_heads)
+    channel = tl.arange(0, width)
+    location = tl.load(positions + token) * cache_stride
+    if head < q_heads:
+        start = token * q_stride + head * 2 * width + channel
+        values = tl.load(q_gate + start).to(tl.float32)
+        weights = tl.load(q_weight + channel).to(tl.float32)
+        normed = _normalize_rope(values, weights, cache, location, channel, width, rotary_dim, eps)
+        offset = (token * q_heads + head) * width + channel
+        tl.store(queries + offset, normed)
+        tl.store(gate_out + offset, tl.load(q_gate + start + width))
+    else:
+        local_head = head - q_heads
+        values = tl.load(keys + token * k_stride + local_head * width + channel).to(tl.float32)
+        weights = tl.load(k_weight + channel).to(tl.float32)
+        normed = _normalize_rope(values, weights, cache, location, channel, width, rotary_dim, eps)
+        tl.store(key_out + (token * kv_heads + local_head) * width + channel, normed)
+
+
+def qk_norm_rope(catalog, q_gate: torch.Tensor, keys: torch.Tensor, q_weight: torch.Tensor,
+                 k_weight: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, eps: float,
+                 q_heads: int, kv_heads: int, width: int, rotary_dim: int,
+                 has_gate: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    if (not has_gate or q_gate.dtype != torch.bfloat16 or keys.dtype != q_gate.dtype
+            or any(t.stride(-1) != 1 for t in (q_gate, keys, q_weight, k_weight, cache))):
+        return catalog.resolve("reference.attn.qk_norm_rope_gate@1")(
+            q_gate, keys, q_weight, k_weight, cache, positions, eps, q_heads, kv_heads, width, rotary_dim, has_gate)
+    rows = q_gate.shape[0]
+    q = q_gate.new_empty((rows, q_heads * width))
+    k = keys.new_empty((rows, kv_heads * width))
+    gate = torch.empty_like(q)
+    if rows:
+        _qk_rope[(rows * (q_heads + kv_heads),)](
+            q_gate, keys, q_weight, k_weight, cache, positions.flatten().contiguous(), q, k, gate,
+            q_gate.stride(0), keys.stride(0), cache.stride(0), q_heads, kv_heads, width, rotary_dim, eps,
+            num_warps=4, enable_fp_fusion=False)
+    return q, k, gate
+
+
+@triton.jit
 def _paged_scores(query, indexes, pages, lanes, positions, scores,
                   groups: tl.constexpr, entries: tl.constexpr, ratio: tl.constexpr, budget: tl.constexpr,
                   stride_q: tl.constexpr, stride_head: tl.constexpr, stride_page: tl.constexpr,
