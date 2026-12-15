@@ -9,10 +9,11 @@ services = ["model@1"]
 
 [requires]
 services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.qwen4.aux@1", "layers.embedding@1", "kernels.catalog@1",
-            "layers.qwen4@1"]
+            "layers.qwen4@1", "layers.qwen4_draft@1", "layers.norm@1"]
 
 [reads]
-config = ["model.hf_config", "model.dtype", "state.kv.page_size", "state.kv.dtype"]
+config = ["model.hf_config", "model.dtype", "state.kv.page_size", "state.kv.dtype", "spec.algorithm", "spec.num_draft_tokens"]
 
 [config]
 "model.qwen4_dense_w8_bytes" = { type = "int", default = 0, binding = "startup", doc = "Optional ROCm memory budget for derived INT8 decode projections; the checkpoint and BF16 weights are kept." }
+"model.qwen4_mtp_vocab_size" = { type = "int", default = 0, binding = "startup", doc = "Optional vocabulary prefix for MTP proposals; 0 uses the full shared head." }

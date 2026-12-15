@@ -28,6 +28,7 @@ class Sample:
 class Round:
     seconds: float
     output_tokens_per_second: float
+    prompt_tokens_per_second: float | None
     requests: list[Sample]
 
 
@@ -77,7 +78,12 @@ def run_round(args: argparse.Namespace, prompts: list[str]) -> Round:
         results = list(executor.map(lambda text: complete(endpoint, args.model, text, args.output_tokens, args.timeout),
                                     prompts))
     elapsed = time.perf_counter() - start
-    return Round(elapsed, sum(s.completion_tokens for s in results) / elapsed, results)
+    if args.input_tokens is not None:
+        observed = {sample.prompt_tokens for sample in results}
+        if observed != {args.input_tokens}:
+            raise RuntimeError(f"expected {args.input_tokens} prompt tokens, got {sorted(observed)}")
+    prompt_rate = sum(s.prompt_tokens for s in results) / elapsed if args.output_tokens == 1 else None
+    return Round(elapsed, sum(s.completion_tokens for s in results) / elapsed, prompt_rate, results)
 
 
 def main() -> None:
@@ -86,28 +92,38 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompts", type=Path, required=True, help="JSON list of rendered prompt strings")
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--input-tokens", type=int, help="expected input length reported by the server")
     parser.add_argument("--output-tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--warmup-rounds", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=300.0)
     args = parser.parse_args()
-    if min(args.concurrency, args.output_tokens, args.rounds, args.timeout) <= 0:
-        parser.error("concurrency, output tokens, rounds and timeout must be positive")
+    if min(args.concurrency, args.output_tokens, args.rounds, args.timeout) <= 0 or args.warmup_rounds < 0:
+        parser.error("concurrency, output tokens, rounds and timeout must be positive; warm-up rounds must be nonnegative")
+    if args.input_tokens is not None and args.input_tokens <= 0:
+        parser.error("input tokens must be positive")
     content = args.prompts.read_bytes()
     prompts = json.loads(content)
     if not isinstance(prompts, list) or any(not isinstance(p, str) or not p for p in prompts):
         parser.error("prompts must be a JSON list of non-empty strings")
-    required = 1 + args.rounds * args.concurrency
+    required = (args.warmup_rounds + args.rounds) * args.concurrency
     if len(prompts) < required:
         parser.error(f"provide at least {required} different prompts including warm-up")
-    run_round(args, prompts[:1])
-    rounds = [run_round(args, prompts[i:i + args.concurrency]) for i in range(1, required, args.concurrency)]
+    measured = args.warmup_rounds * args.concurrency
+    for i in range(0, measured, args.concurrency):
+        run_round(args, prompts[i:i + args.concurrency])
+    rounds = [run_round(args, prompts[i:i + args.concurrency]) for i in range(measured, required, args.concurrency)]
     samples = [sample for round_ in rounds for sample in round_.requests]
     ttft = [sample.ttft for sample in samples]
     tpot = [sample.tpot for sample in samples if sample.tpot is not None]
+    prompt_rates = [r.prompt_tokens_per_second for r in rounds if r.prompt_tokens_per_second is not None]
     print(json.dumps({"model": args.model, "prompt_manifest_sha256": hashlib.sha256(content).hexdigest(),
                       "concurrency": args.concurrency, "output_tokens": args.output_tokens,
+                      "expected_input_tokens": args.input_tokens,
+                      "warmup_rounds": args.warmup_rounds,
                       "rounds": [asdict(round_) for round_ in rounds],
                       "median_output_tokens_per_second": statistics.median(r.output_tokens_per_second for r in rounds),
+                      "median_prompt_tokens_per_second": statistics.median(prompt_rates) if prompt_rates else None,
                       "ttft_seconds": percentiles(ttft), "tpot_seconds": percentiles(tpot) if tpot else None}, indent=2))
 
 

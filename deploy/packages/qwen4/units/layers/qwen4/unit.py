@@ -10,10 +10,12 @@ import torch
 import torch.nn.functional as F
 
 from core.contracts.plan import BatchPlan, PersistentBatch, PlanKey
+from core.contracts.records import Column
 from core.contracts.state import StateDecl
-from layers.qwen4.metadata import Metadata
+from layers.qwen4.metadata import Metadata, device_index
 from layers.solutions import Kernels  # pyright: ignore[reportMissingImports] - provided by layers-common
 from models.qwen4_config import Qwen4Config
+from models.qwen4_states import SLOTS
 from models.qwen4_weights import W8_CODES, W8_SCALES
 
 
@@ -34,34 +36,37 @@ class GraphBinding:
 
 
 class Layer:
-    def __init__(self, ctx: Any, config: Any) -> None:
+    def __init__(self, ctx: Any, config: Any, draft: bool = False) -> None:
         self.kernels = Kernels(ctx.use("kernels.catalog@1"), config, "qwen4")
-        self.gdn, self.rope = ctx.use("layers.gdn@1"), ctx.use("layers.rope@1")
+        self.gdn = None if draft else ctx.use("layers.gdn@1")
+        self.rope = ctx.use("layers.rope@1")
         self.norm = ctx.use("layers.norm@1")
         self.kv, self.slots = ctx.use("state.kv.paged@1"), ctx.use("state.qwen4.aux@1")
         self.page = int(config["state.kv.page_size"])
         self.max_context = int(config["batch.max_context_len"])
         self.metadata: Metadata | None = None
-        self.graph_metadata: dict[int, Metadata] = {}
+        self.graph_metadata: dict[tuple[int, int], Metadata] = {}
         self.graph_buffers: dict[str, torch.Tensor] = {}
         self.generation = 0
         self.phase = "prefill"
 
     def setup(self, cfg: Qwen4Config, text: Mapping[str, Any]) -> None:
         self.cfg = cfg
-        self._has_gdn = "linear_attention" in cfg.layers
+        self._has_gdn = self.gdn is not None and "linear_attention" in cfg.layers
         self.eps = float(text.get("rms_norm_eps", 1e-6))
         self.activation = str(text.get("hidden_act", "silu"))
         if text.get("output_gate_type", "sigmoid") != "sigmoid":
             raise ValueError("Qwen4 FP8 requires the sigmoid GDN output gate")
         rope = text.get("rope_parameters", {})
         self.theta = float(rope.get("rope_theta", 10_000_000))
+        if self.gdn is None:
+            self.theta = float(text.get("mtp", {}).get("rope_theta", self.theta))
         fraction = float(rope.get("partial_rotary_factor", text.get("partial_rotary_factor", 0.25)))
         self.rotary_dim = int(cfg.head_dim * fraction)
 
     @property
     def binding(self) -> GraphBinding:
-        gdn = self.gdn.binding
+        gdn = self.gdn.binding if self.gdn is not None else GraphBinding(0, {})
         return GraphBinding(self.generation + gdn.generation, {**gdn.buffers(), **self.graph_buffers})
 
     def release_graphs(self) -> None:
@@ -70,7 +75,8 @@ class Layer:
             self.graph_buffers.clear()
             self.metadata = None
             self.generation += 1
-        self.gdn.release_graphs()
+        if self.gdn is not None:
+            self.gdn.release_graphs()
 
     def resolve(self, states: Sequence[StateDecl]) -> Mapping[str, Mapping[str, str]]:
         cfg = self.cfg
@@ -84,19 +90,21 @@ class Layer:
         calls: dict[str, Mapping[str, int]] = {name: shape for name in DEFINITIONS}
         prefill_calls = {**calls, "qwen4.gdn_prefill@1": shape} if self._has_gdn else calls
         resolved = self.kernels.resolve({"prefill": prefill_calls, "decode": calls})
-        if self._has_gdn:
+        if self._has_gdn and self.gdn is not None:
             for phase, selected in self.gdn.resolve(states).items():
                 resolved[phase].update({k: v for k, v in selected.items() if k != "backend"})
         return resolved
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         if key.bucket:
-            meta = self.graph_metadata.get(key.bucket)
+            layout = (key.bucket, plan.draft_tokens)
+            meta = self.graph_metadata.get(layout)
             if meta is None:
                 device = batch.binding.buffers()["req_to_token"].device
-                meta = Metadata.decode_bucket(key.bucket, self.max_context, self.page, device)
-                self.graph_metadata[key.bucket] = meta
-                self.graph_buffers.update({f"qwen4.{key.bucket}.{name}": value for name, value in vars(meta).items()
+                meta = Metadata.decode_bucket(key.bucket, self.max_context, self.page, device, plan.draft_tokens)
+                self.graph_metadata[layout] = meta
+                self.graph_buffers.update({f"qwen4.{key.bucket}.{plan.draft_tokens}.{name}": value
+                                           for name, value in vars(meta).items()
                                            if isinstance(value, torch.Tensor)})
                 self.generation += 1
             meta.update_decode(batch, plan, self.page)
@@ -104,8 +112,40 @@ class Layer:
         else:
             self.metadata = Metadata.from_batch(batch, plan, self.page)
         self.phase = "graph" if key.bucket else key.phase
-        if self._has_gdn:
+        if self._has_gdn and self.gdn is not None:
             self.gdn.prepare(batch, plan, key)
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool:
+        return ((v_bucket, steps) in self.graph_metadata
+                and (self.gdn is not None or d_bucket == 0 or (d_bucket, 0) in self.graph_metadata))
+
+    def prepare_verify_graph_dev(self, batch: PersistentBatch, size: int, steps: int, rids: Sequence[int],
+                                 idx_dev: torch.Tensor, start_dev: torch.Tensor, start_lb: Sequence[int]) -> bool:
+        meta = self.graph_metadata.get((size, steps))
+        if meta is None or meta.track_slots is None:
+            return False
+        meta.update_decode_device(batch, idx_dev, start_dev, self.page)
+        tracked, destinations, _ = batch.track(SLOTS)
+        targets = {row: slot + 1 for row, slot in zip(tracked, destinations, strict=True)}
+        updates = [targets.get(row, 0) for row in rids] + [0] * (size - len(rids))
+        meta.track_slots.copy_(device_index(updates, start_dev.device))
+        if self._has_gdn and self.gdn is not None:
+            # GDN verify uses the row-to-slot map; exact positions belong to the QSA/PLE metadata.
+            plan = BatchPlan(Column.of("i32", rids), Column.of("i32", [steps] * len(rids)),
+                             Column.of("i32", start_lb), Column.of("i64", []),
+                             Column.of("u8", [0] * len(rids)), "decode", size, steps)
+            self.gdn.prepare(batch, plan, PlanKey("decode", size))
+        self.phase, self.metadata = "graph", meta
+        return True
+
+    def prepare_draft_graph_dev(self, batch: PersistentBatch, size: int, idx_dev: torch.Tensor,
+                                positions: torch.Tensor) -> bool:
+        meta = self.graph_metadata.get((size, 0))
+        if meta is None or self.gdn is not None:
+            return False
+        meta.update_decode_device(batch, idx_dev, positions, self.page)
+        self.phase, self.metadata = "graph", meta
+        return True
 
     def forward(self, layer: int, streams: torch.Tensor, positions: torch.Tensor, input_ids: torch.Tensor,
                 weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
@@ -161,6 +201,8 @@ class Layer:
         return routed + shared * self.linear(x, weights, "mlp.shared_expert_gate.weight").sigmoid()
 
     def _gdn(self, layer: int, meta: Metadata, x: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        if self.gdn is None:
+            raise RuntimeError("The Qwen4 draft layer uses QSA")
         cfg, p = self.cfg, "linear_attn."
         qkvz = self.linear(x, weights, p + "in_proj_qkvz.weight")
         ba = self.linear(x, weights, p + "in_proj_ba.weight")
@@ -207,13 +249,21 @@ class Layer:
         p += "indexer."
         projected = self.linear(x, weights, p + "index_qk_proj.weight")
         raw = projected[:, -cfg.index_dim:]
-        history = self.slots.bind(layer).buffers()["index_history"]
+        paged_history = pool.get("index_raw")
+        history = self.slots.bind(layer).buffers()["index_history"] if paged_history is None else None
+        if paged_history is not None:
+            paged_history[meta.write_slots] = raw
         tokens = torch.arange(x.shape[0], device=x.device)
         boundary = (meta.positions + 1).remainder(cfg.ratio) == 0
         complete = tokens if self.phase == "graph" else tokens[boundary]
         if complete.numel():
             offsets = torch.arange(1 - cfg.ratio, 1, device=x.device)
-            pooled = meta.read_history(raw, history, complete, offsets).float().mean(1).to(x.dtype)
+            if history is not None:
+                raw_context = meta.read_history(raw, history, complete, offsets)
+            else:
+                assert paged_history is not None
+                raw_context = meta.read_pages(paged_history, complete, offsets, self.page)
+            pooled = raw_context.float().mean(1).to(x.dtype)
             normalized = self.norm.gemma_rms(pooled, weights[p + "k_layernorm.weight"], self.eps).unsqueeze(1)
             anchors = (meta.positions[complete] + 1 - cfg.ratio).clamp_min(0)
             rotated = self._index_rope(normalized, anchors).squeeze(1)
@@ -222,7 +272,8 @@ class Layer:
                 # Incomplete groups write only the reserved padding page.
                 slots = torch.where(boundary, slots, 0)
             pool["index"][slots] = rotated
-        meta.save_history(raw, history)
+        if history is not None:
+            meta.save_history(raw, history)
         if meta.longest <= cfg.budget:
             ids = torch.arange(meta.longest, device=x.device, dtype=torch.int32).expand(x.shape[0], -1)
             ids = torch.where(ids <= meta.positions[:, None], ids, -1)
@@ -251,7 +302,7 @@ class Layer:
         tokens = torch.arange(input_ids.numel(), device=input_ids.device)
         offsets = torch.arange(1 - cfg.ngram, 1, device=input_ids.device)
         contexts = meta.read_history(input_ids, hidden["token_history"], tokens, offsets, cfg.eos)
-        meta.save_history(input_ids, hidden["token_history"], cfg.eos)
+        self._save_ple(layer, "token_history", meta, input_ids, hidden["token_history"], cfg.eos)
         e = p + "ple_embedding."
         ids = self.kernels(self.phase, "qwen4.ngram_hash@1")(
             contexts, weights[e + "layer_multipliers"], weights[e + "ngram_heads_vocab_sizes"],
@@ -268,12 +319,44 @@ class Layer:
         history = hidden["ple_history"]
         offsets = torch.arange(1 - cfg.ple_conv, 1, device=tokens.device) * cfg.ngram
         context = meta.read_history(conv_input, history, tokens, offsets)
-        meta.save_history(conv_input, history)
+        self._save_ple(layer, "ple_history", meta, conv_input, history)
         coefficients = weights[p + "conv1d.weight"].squeeze(1).T
         conv = (context.float() * coefficients.float()).sum(1)
         return (streams.float() + gated.float() + F.silu(conv).reshape_as(streams)).to(streams.dtype)
 
+    def _save_ple(self, layer: int, name: str, meta: Metadata, values: torch.Tensor, history: torch.Tensor,
+                  padding: int = 0) -> None:
+        if meta.verify_steps:
+            tokens = torch.arange(values.shape[0], device=values.device)
+            offsets = torch.arange(1 - history.shape[1], 1, device=history.device)
+            tape = self.slots.verify_history(layer, name)
+            rows = values.shape[0] // meta.verify_steps
+            tape[:rows].copy_(meta.read_history(values, history, tokens, offsets, padding).reshape_as(tape[:rows]))
+        else:
+            meta.save_history(values, history, padding)
+
+
+class TargetLayer(Layer):
+    def commit(self, steps: torch.Tensor, track_steps: torch.Tensor) -> None:
+        meta = self.metadata
+        if meta is None or not meta.verify_steps or meta.track_slots is None:
+            raise RuntimeError("Qwen4 commit requires a verify step")
+        if self._has_gdn and self.gdn is not None:
+            self.gdn.commit(steps, track_steps)
+        n = steps.shape[0]
+        lanes = torch.arange(n, device=steps.device)
+        track = (track_steps >= 0) & (meta.track_slots[:n] > 0)
+        targets = torch.where(track, meta.track_slots[:n], 0)
+        for layer in self.cfg.ple_layers:
+            buffers = self.slots.bind(layer).buffers()
+            for name in ("token_history", "ple_history"):
+                history = buffers[name]
+                tape = self.slots.verify_history(layer, name)
+                history[meta.history_slots[:n]] = tape[lanes, steps]
+                history[targets] = tape[lanes, track_steps.clamp_min(0)]
+
 
 class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
-        ctx.provide("layers.qwen4@1", Layer(ctx, config))
+        ctx.provide("layers.qwen4@1", TargetLayer(ctx, config))
+        ctx.provide("layers.qwen4_draft@1", Layer(ctx, config, draft=True))

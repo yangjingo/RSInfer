@@ -8,7 +8,7 @@ PAGED = "kv.paged"
 SLOTS = "gdn.slots"
 
 
-def declarations(cfg: Qwen4Config, page: int, dtype: str, kv_dtype: str) -> list[StateDecl]:
+def declarations(cfg: Qwen4Config, page: int, dtype: str, kv_dtype: str, speculative: bool = False) -> list[StateDecl]:
     """Share page IDs and slot checkpoint IDs across their constituent tensors."""
     if page < cfg.ratio or page % cfg.ratio:
         raise ValueError("page size must be divisible by the QSA compression ratio")
@@ -21,8 +21,12 @@ def declarations(cfg: Qwen4Config, page: int, dtype: str, kv_dtype: str) -> list
         else:
             kv = ((page, cfg.kv_heads, cfg.head_dim), "u8" if kv_dtype == "fp8" else kv_dtype)
             index = ((page // cfg.ratio, cfg.index_dim), dtype)
-            result.append(StateDecl(PAGED, layer, {"k": kv, "v": kv, "index": index}, "request", page))
-            slots["index_history"] = ((cfg.ratio - 1, cfg.index_dim), dtype)
+            paged = {"k": kv, "v": kv, "index": index}
+            if speculative:
+                paged["index_raw"] = ((page, cfg.index_dim), dtype)
+            else:
+                slots["index_history"] = ((cfg.ratio - 1, cfg.index_dim), dtype)
+            result.append(StateDecl(PAGED, layer, paged, "request", page))
         if layer in cfg.ple_layers:
             slots["token_history"] = ((cfg.ngram - 1,), "i64")
             slots["ple_history"] = (((cfg.ple_conv - 1) * cfg.ngram, cfg.hc * cfg.hidden), dtype)

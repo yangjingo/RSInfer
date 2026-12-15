@@ -91,7 +91,7 @@ def vocabulary_layout(cfg: Qwen4Config, text: Mapping[str, Any]) -> dict[int, PL
     return layouts
 
 
-def declarations(cfg: Qwen4Config, ple: Mapping[int, PLELayout], dtype: str) -> list[WeightDecl]:
+def declarations(cfg: Qwen4Config, ple: Mapping[int, PLELayout], dtype: str, speculative: bool = False) -> list[WeightDecl]:
     """Declare full-precision tensors, raw FP8 payloads and separate scales for TP1."""
     result: list[WeightDecl] = []
 
@@ -115,6 +115,12 @@ def declarations(cfg: Qwen4Config, ple: Mapping[int, PLELayout], dtype: str) -> 
     add("embed_tokens.weight", cfg.vocab, hidden)
     add("lm_head.weight", cfg.vocab, hidden)
     hc("hyper_connection_mixer.", inject=False)
+    if speculative:
+        for name in ("fc_embedding", "fc_hidden"):
+            add(f"mtp.{name}.weight", hidden, hidden)
+        add("mtp.pre_fc_norm_embedding.weight", hidden)
+        add("mtp.pre_fc_norm_hidden.weight", streams)
+        hc("mtp.hyper_connection_mixer.", inject=False)
     for layer, kind in enumerate(cfg.layers):
         prefix = f"layers.{layer}."
         hc(prefix + "attn_hyper_connection.")
@@ -201,14 +207,20 @@ class CheckpointLoader:
 
     def __init__(self, cfg: Qwen4Config, decls: Sequence[WeightDecl], ple: Mapping[int, PLELayout],
                  dense_w8: Sequence[str] = (),
-                 quantize_w8: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None) -> None:
+                 quantize_w8: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+                 speculative: bool = False) -> None:
         self.sources: dict[str, Destination] = {}
         self.dense_w8 = tuple(dense_w8)
         self.quantize_w8 = quantize_w8
         packed = packed_projections(cfg)
+        draft_prefix = f"layers.{len(cfg.layers) - 1}."
         for decl in decls:
             name = decl.name
             source = name if name == "lm_head.weight" else LANGUAGE + name
+            if speculative and name.startswith(draft_prefix):
+                source = "mtp.layers.0." + name.removeprefix(draft_prefix)
+            elif speculative and name.startswith("mtp."):
+                source = name
             if ".experts." in name:
                 prefix, field = source.split(".experts.", 1)
                 for index in range(decl.shape[0]):

@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from . import dense, gdn_conv, gdn_recurrent, gdn_track
+from . import dense, gdn_conv, gdn_recurrent, gdn_track, gdn_verify
 
 
 def align_routes(picked: torch.Tensor, block: int, experts: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -194,3 +194,21 @@ def gdn_packed_decode(qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, a_log
 def gdn_track_states(conv: torch.Tensor, temporal: torch.Tensor, slots: torch.Tensor,
                      mask: torch.Tensor, destinations: torch.Tensor) -> None:
     gdn_track.track_mamba_states_all_layers(conv, temporal, slots, mask, destinations, mask.numel())
+
+
+def gdn_verify_recurrent(a_log: torch.Tensor, dt_bias: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                         a: torch.Tensor, b: torch.Tensor, temporal: torch.Tensor, slots: torch.Tensor,
+                         tape: torch.Tensor, lanes: torch.Tensor, steps: int) -> torch.Tensor:
+    offsets = torch.arange(slots.numel() + 1, device=q.device, dtype=torch.int32) * steps
+    return gdn_verify.fused_sigmoid_gating_delta_rule_update(
+        a_log, a, dt_bias, 1.0, 20.0, q, k, v, b, temporal, slots, offsets,
+        use_qk_l2norm_in_kernel=True, disable_state_update=True,
+        intermediate_states_buffer=tape, intermediate_state_indices=lanes)
+
+
+def gdn_commit(conv: torch.Tensor, temporal: torch.Tensor, conv_tape: torch.Tensor, temporal_tape: torch.Tensor,
+               slots: torch.Tensor, lanes: torch.Tensor, steps: torch.Tensor, target: torch.Tensor,
+               track_steps: torch.Tensor) -> None:
+    for pool, tape in ((conv, conv_tape), (temporal, temporal_tape)):
+        gdn_track.fused_mamba_state_scatter_with_mask(pool, tape, slots, steps, lanes)
+        gdn_track.fused_mamba_state_scatter_with_mask(pool, tape, target, track_steps, lanes)

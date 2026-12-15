@@ -9,3 +9,6 @@ services = ["state.qwen4.aux@1"]
 
 [requires]
 services = ["state.gdn.slots@1"]
+
+[reads]
+config = ["batch.max_rows", "spec.algorithm", "spec.num_draft_tokens"]

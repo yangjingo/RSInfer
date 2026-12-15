@@ -1,10 +1,6 @@
-"""Qwen4 text configuration and proposed RSInfer state geometry.
-
-Not an installed model or state store. Config fields follow the official FP8
-config; PLE layer IDs are one-based (SGLang qwen4_exp.py, blob 4f245b3a).
-"""
+"""Official Qwen4 FP8 geometry. PLE checkpoint layer IDs are one-based."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 
@@ -37,6 +33,13 @@ class Qwen4Config:
     ple_conv: int
     vocab: int
     eos: int
+
+    def with_mtp_layer(self, text: dict[str, Any]) -> Qwen4Config:
+        if text.get("mtp_num_hidden_layers") != 1 or text.get("mtp_use_dedicated_embeddings", False):
+            raise ValueError("Qwen4 chain speculation requires a single MTP layer with shared embeddings")
+        if text.get("mtp", {}).get("layer_types", ["full_attention"]) != ["full_attention"]:
+            raise ValueError("Qwen4 MTP requires an indexed attention draft layer")
+        return replace(self, layers=(*self.layers, "full_attention"))
 
     @classmethod
     def from_hf(cls, root: dict[str, Any]) -> Qwen4Config:

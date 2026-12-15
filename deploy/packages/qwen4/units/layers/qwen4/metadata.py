@@ -43,36 +43,62 @@ class Metadata:
     save_slots: torch.Tensor
     longest: int
     prefill: Prefill | None = None
+    verify_steps: int = 0
+    track_slots: torch.Tensor | None = None
 
     @classmethod
-    def decode_bucket(cls, size: int, context: int, page: int, device: torch.device) -> Metadata:
-        lanes = torch.arange(size, device=device)
-        slots = torch.zeros_like(lanes)
+    def decode_bucket(cls, size: int, context: int, page: int, device: torch.device, verify_steps: int = 0) -> Metadata:
+        row = torch.arange(size, device=device)
+        steps = verify_steps or 1
+        lanes = row.repeat_interleave(steps)
+        slots = torch.zeros_like(row)
+        tokens = torch.zeros_like(lanes)
         pages = slots.new_zeros((size, (context + page - 1) // page))
-        return cls(lanes, lanes, slots.clone(), pages, slots.clone(), slots,
-                   lanes.repeat(2), slots.new_zeros(2 * size), context)
+        tracks = slots.clone() if verify_steps else None
+        return cls(lanes, row * steps, tokens, pages, tokens.clone(), slots,
+                   row.repeat(2), slots.new_zeros(2 * size), context, None, verify_steps, tracks)
 
     def update_decode(self, batch: PersistentBatch, plan: BatchPlan, page: int) -> None:
-        buffers = batch.binding.buffers()
-        table = buffers["req_to_token"]
-        size = self.lanes.numel()
+        device = self.positions.device
+        size = self.history_slots.numel()
         rows = [int(row) for row in plan.rows.values()]
         positions = [int(position) for position in plan.positions.values()]
         padding = size - len(rows)
-        row_ids = device_index([row + 1 for row in rows] + [0] * padding, table.device)
-        self.positions.copy_(device_index(positions + [0] * padding, table.device))
-        self.pages.copy_(table[row_ids, :self.longest:page] // page)
-        self.write_slots.copy_(table[row_ids, self.positions])
-        self.history_slots.copy_(buffers[f"slots.{SLOTS}"][row_ids])
-        self.save_slots[:size].copy_(self.history_slots)
+        row_ids = device_index([row + 1 for row in rows] + [0] * padding, device)
+        starts = positions + [0] * padding
+        actual = device_index([start + step for start in starts for step in range(self.verify_steps or 1)], device)
+        self._update_tables(batch, row_ids, actual, page)
         tracked, destinations, cutoffs = batch.track(SLOTS)
         by_row = {row: lane for lane, row in enumerate(rows)}
         saves = [0] * size
         for row, destination, cutoff in zip(tracked, destinations, cutoffs, strict=True):
             lane = by_row.get(row)
-            if lane is not None and positions[lane] + 1 == cutoff:
+            if lane is not None and (self.verify_steps or positions[lane] + 1 == cutoff):
                 saves[lane] = destination + 1
-        self.save_slots[size:].copy_(device_index(saves, table.device))
+        saved = device_index(saves, device)
+        if self.track_slots is not None:
+            self.track_slots.copy_(saved)
+        else:
+            self.save_slots[size:].copy_(saved)
+
+    def _update_tables(self, batch: PersistentBatch, row_ids: torch.Tensor, positions: torch.Tensor, page: int) -> None:
+        buffers = batch.binding.buffers()
+        table = buffers["req_to_token"]
+        self.positions.copy_(positions)
+        self.pages.copy_(table[row_ids, :self.longest:page] // page)
+        self.write_slots.copy_(table[row_ids[self.lanes], positions])
+        self.history_slots.copy_(buffers[f"slots.{SLOTS}"][row_ids])
+        self.save_slots[:row_ids.numel()].copy_(self.history_slots)
+
+    def update_decode_device(self, batch: PersistentBatch, idx: torch.Tensor, start: torch.Tensor, page: int) -> None:
+        rows = self.history_slots.numel()
+        steps = self.verify_steps or 1
+        row_ids = self.history_slots.new_zeros(rows)
+        row_ids[:idx.numel()].copy_(idx)
+        positions = self.positions.new_zeros((rows, steps))
+        offsets = torch.arange(steps, device=start.device)
+        positions[:idx.numel()].copy_(start[:, None] + offsets[None, :])
+        self._update_tables(batch, row_ids, positions.flatten(), page)
 
     @classmethod
     def from_batch(cls, batch: PersistentBatch, plan: BatchPlan, page: int) -> Metadata:
@@ -94,6 +120,7 @@ class Metadata:
         slots = slot_map[row_index].long()
         tracked, destinations, cutoffs = batch.track(SLOTS)
         by_row = {row: lane for lane, row in enumerate(rows)}
+        verify_steps = plan.draft_tokens if plan.phase == "decode" else 0
         save_tokens: list[int] = []
         save_slots: list[int] = []
         cuts = [0] * len(rows)
@@ -102,8 +129,11 @@ class Metadata:
         checkpoint_slots: list[int] = []
         finished: list[int] = []
         finished_slots: list[int] = []
+        verify_tracks = [0] * len(rows)
         for row, dst, upto in zip(tracked, destinations, cutoffs, strict=True):
             lane = by_row.get(row)
+            if lane is not None and verify_steps:
+                verify_tracks[lane] = dst + 1
             if lane is not None and before[lane] < upto <= before[lane] + counts[lane]:
                 keep = upto - before[lane]
                 token = starts[lane] + keep
@@ -130,7 +160,14 @@ class Metadata:
                               device_index(checkpoint_slots, device), device_index(finished, device),
                               device_index(finished_slots, device))
         return cls(lanes, device_index(starts[:len(rows)], device), positions, pages,
-                   table[row_index[lanes], positions].long(), slots, saves, targets, longest, prefill)
+                   table[row_index[lanes], positions].long(), slots, saves, targets, longest, prefill,
+                   verify_steps, device_index(verify_tracks, device) if verify_steps else None)
+
+    def read_pages(self, values: torch.Tensor, tokens: torch.Tensor, offsets: torch.Tensor,
+                   page: int) -> torch.Tensor:
+        positions = (self.positions[tokens, None] + offsets[None, :]).clamp_min(0)
+        physical = self.pages[self.lanes[tokens, None], positions // page] * page + positions % page
+        return values[physical]
 
     def read_history(self, values: torch.Tensor, history: torch.Tensor, tokens: torch.Tensor, offsets: torch.Tensor,
                      padding: int = 0) -> torch.Tensor:

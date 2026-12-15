@@ -19,8 +19,10 @@ class Unit:
             return
         strix = import_module("strix")
         from .dense import pack_w8, project
-        from .ops import (StrixMoe, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill, gdn_prefill_conv,
-                          gdn_track_states, hc_inject, hc_mix, hc_norm, paged_sparse_gqa)
+        from .gdn_verify import verify_conv
+        from .ops import (StrixMoe, gdn_commit, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill,
+                          gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_mix, hc_norm,
+                          paged_sparse_gqa)
         from .qsa import expand, paged_index_score
 
         catalog = ctx.use("kernels.catalog@1")
@@ -50,6 +52,9 @@ class Unit:
             ("gdn.packed_decode@1", gdn_packed_decode, "ops:gdn_packed_decode", {"head_k_dim": [128], "head_v_dim": [128]},
              "Triton ROCm", True),
             ("gdn.track_states@1", gdn_track_states, "ops:gdn_track_states", {}, "Triton ROCm", True),
+            ("gdn.verify_conv1d_update@1", verify_conv, "gdn_verify:verify_conv", {"conv_as_x": [1]}, "Triton ROCm", True),
+            ("gdn.verify_recurrent@1", gdn_verify_recurrent, "ops:gdn_verify_recurrent", {}, "Triton ROCm", True),
+            ("gdn.commit_states@1", gdn_commit, "ops:gdn_commit", {}, "Triton ROCm", True),
         )
         for definition, function, entry, shapes, library, capturable in solutions:
             name = f"rocm.{definition}"

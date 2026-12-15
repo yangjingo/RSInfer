@@ -24,12 +24,14 @@ class Binding:
 class AuxPool:
     """A single store to the ledger, with GDN buffers owned by the shared GDN unit."""
 
-    def __init__(self, platform: Any, gdn: Any) -> None:
+    def __init__(self, platform: Any, gdn: Any, rows: int, steps: int) -> None:
         self.platform, self.gdn = platform, gdn
+        self.rows, self.steps = rows, steps
         self.generation = 0
         self.gdn_layers: set[int] = set()
         self.layout: tuple[int, list[StateDecl]] = (0, [])
         self.layers: dict[int, dict[str, torch.Tensor]] = {}
+        self.verify_layers: dict[int, dict[str, torch.Tensor]] = {}
         self.owned: list[Any] = []
 
     def declare(self, decls: Sequence[StateDecl]) -> None:
@@ -47,11 +49,17 @@ class AuxPool:
         try:
             for decl in aux:
                 tensors: dict[str, torch.Tensor] = {}
+                verify: dict[str, torch.Tensor] = {}
                 for name, (shape, dtype) in decl.tensors.items():
                     buffer = self.platform.alloc(0, 0, shape=(size + 1, *shape), dtype=dtype)
                     self.owned.append(buffer)
                     tensors[name] = self.platform.tensor(buffer)
+                    if self.steps:
+                        tape = self.platform.alloc(0, 0, shape=(self.rows, self.steps, *shape), dtype=dtype)
+                        self.owned.append(tape)
+                        verify[name] = self.platform.tensor(tape)
                 self.layers[decl.layer] = tensors
+                self.verify_layers[decl.layer] = verify
         except BaseException:
             self.free()
             raise
@@ -68,6 +76,9 @@ class AuxPool:
 
     def capacity(self) -> int:
         return int(self.gdn.capacity())
+
+    def verify_history(self, layer: int, name: str) -> torch.Tensor:
+        return self.verify_layers[layer][name]
 
     def scratch(self) -> Sequence[int]:
         return [-1]
@@ -96,11 +107,12 @@ class AuxPool:
             self.generation += 1
         for buffer in self.owned:
             self.platform.free(buffer)
-        self.layout, self.owned, self.layers = (0, []), [], {}
+        self.layout, self.owned, self.layers, self.verify_layers = (0, []), [], {}, {}
 
 
 class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
-        self.pool = AuxPool(ctx.platform, ctx.use("state.gdn.slots@1"))
+        steps = int(config["spec.num_draft_tokens"]) if config["spec.algorithm"] else 0
+        self.pool = AuxPool(ctx.platform, ctx.use("state.gdn.slots@1"), int(config["batch.max_rows"]), steps)
         ctx.effect(lambda: self.pool.free, label="qwen4 auxiliary state")
         ctx.provide("state.qwen4.aux@1", self.pool)

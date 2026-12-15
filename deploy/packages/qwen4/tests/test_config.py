@@ -160,8 +160,10 @@ def test_prefill_maps_a_checkpoint_inside_the_chunk_and_a_final_checkpoint() -> 
     batch = cast(PersistentBatch, SimpleNamespace(binding=SimpleNamespace(buffers=lambda: buffers),
                                                  track=lambda _: ([0, 1], [3, 4], [64, 65])))
     plan = BatchPlan(Column.of("i32", [1, 0]), Column.of("i32", [1, 128]), Column.of("i32", [64, 0]),
-                     Column.of("i64", [0] * 129), Column.of("u8", [0, 0]), "prefill", 0)
-    meta = Metadata.from_batch(batch, plan, 64).prefill
+                     Column.of("i64", [0] * 129), Column.of("u8", [0, 0]), "prefill", 0, draft_tokens=3)
+    metadata = Metadata.from_batch(batch, plan, 64)
+    assert metadata.verify_steps == 0
+    meta = metadata.prefill
     assert meta is not None
     assert meta.offsets.tolist() == [0, 1, 129]
     assert meta.chunk_offsets.tolist() == [0, 1, 3]
@@ -172,3 +174,38 @@ def test_prefill_maps_a_checkpoint_inside_the_chunk_and_a_final_checkpoint() -> 
     assert meta.checkpoint_slots.tolist() == [4]
     assert meta.finished.tolist() == [0]
     assert meta.finished_slots.tolist() == [5]
+
+
+def test_verify_bucket_has_distinct_token_positions_and_row_track_slots() -> None:
+    buffers = {"req_to_token": torch.tensor([[0] * 8, list(range(4, 12)), [0] * 8, list(range(48, 56))]),
+               f"slots.{SLOTS}": torch.tensor([0, 3, 0, 7])}
+    batch = cast(PersistentBatch, SimpleNamespace(binding=SimpleNamespace(buffers=lambda: buffers),
+                                                 track=lambda _: ([0, 2], [8, 9], [-64, -64])))
+    plan = BatchPlan(Column.of("i32", [2, 0]), Column.of("i32", [3, 3]), Column.of("i32", [5, 2]),
+                     Column.of("i64", [17] * 6), Column.of("u8", [0, 0]), "decode", 4, draft_tokens=3)
+    meta = Metadata.decode_bucket(4, 8, 4, torch.device("cpu"), verify_steps=3)
+    meta.update_decode(batch, plan, 4)
+    assert meta.write_slots.tolist() == [53, 54, 55, 6, 7, 8, 0, 0, 0, 0, 0, 0]
+    assert meta.lanes.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+    assert meta.track_slots is not None
+    assert meta.track_slots.tolist() == [10, 9, 0, 0]
+    raw = torch.arange(56)
+    assert meta.read_pages(raw, torch.tensor([2, 5]), torch.tensor([-3, -2, -1, 0]), 4).tolist() == [
+        [52, 53, 54, 55], [5, 6, 7, 8]]
+
+
+def test_mtp_uses_the_official_draft_tensors_and_paged_index_history() -> None:
+    config_data = config()
+    target = Qwen4Config.from_hf(config_data)
+    draft = target.with_mtp_layer({"mtp_num_hidden_layers": 1})
+    slots_and_pages = state_declarations(draft, 64, "bf16", "bf16", speculative=True)
+    page = next(state for state in slots_and_pages if state.layer == len(target.layers))
+    assert page.kind == PAGED
+    assert page.tensors["index_raw"] == ((64, target.index_dim), "bf16")
+    assert all("index_history" not in state.tensors for state in slots_and_pages)
+    layouts = {target.ple_layers[0]: PLELayout((2,) * 16, 32, 3, 128)}
+    weights = weight_declarations(draft, layouts, "bf16", speculative=True)
+    loader = CheckpointLoader(draft, weights, layouts, speculative=True)
+    assert loader.wants_weight("mtp.fc_embedding.weight")
+    assert loader.sources["mtp.layers.0.self_attn.v_proj.weight"].name == "layers.40.self_attn.kv_proj.weight"
+    assert loader.sources["mtp.layers.0.mlp.experts.0.gate_proj.weight"].start == 0

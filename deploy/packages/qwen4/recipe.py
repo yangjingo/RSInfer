@@ -32,14 +32,19 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     from models.qwen4_config import Qwen4Config
     from models.qwen4_states import declarations
 
-    if args.ranks != 1 or args.speculative_algorithm:
-        raise SystemExit("Qwen4 currently supports TP1 with speculation disabled")
+    algorithm = args.speculative_algorithm.strip().lower()
+    if args.ranks != 1 or algorithm not in {"", "eagle", "nextn"}:
+        raise SystemExit("Qwen4 supports TP1 and optional chain MTP via EAGLE or NEXTN")
     if args.dummy:
         raise SystemExit("Generate a Qwen4 checkpoint with rsinfer checkpoint to initialize its FP8 and PLE buffers")
     kv_dtype = args.kv_dtype if args.kv_dtype not in {None, "auto"} else args.dtype
     if kv_dtype not in {"bf16", "f16", "f32", "fp8"}:
         raise SystemExit("Qwen4 requires bf16, f16, f32 or fp8 KV storage")
-    decls = declarations(Qwen4Config.from_hf(cfg), args.page_size, args.dtype, kv_dtype)
+    speculative = bool(algorithm)
+    geometry = Qwen4Config.from_hf(cfg)
+    if speculative:
+        geometry = geometry.with_mtp_layer(text_config(cfg))
+    decls = declarations(geometry, args.page_size, args.dtype, kv_dtype, speculative)
     values = {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": args.dtype,
               "model.hf_config": cfg, "state.gdn.conv_dtype": args.dtype, "state.gdn.ssm_dtype": "f32"}
     compatibility = model / "tokenizer-compat"
@@ -61,9 +66,13 @@ def checkpoint(args: argparse.Namespace) -> int:
     if args.layers:
         cfg = cut(cfg, args.layers)
     geometry = Qwen4Config.from_hf(cfg)
-    layouts = vocabulary_layout(geometry, text_config(cfg))
-    specs = declarations(geometry, layouts, args.dtype)
-    mappings = CheckpointLoader(geometry, specs, layouts).sources
+    text = text_config(cfg)
+    speculative = text.get("mtp_num_hidden_layers") == 1
+    if speculative:
+        geometry = geometry.with_mtp_layer(text)
+    layouts = vocabulary_layout(geometry, text)
+    specs = declarations(geometry, layouts, args.dtype, speculative)
+    mappings = CheckpointLoader(geometry, specs, layouts, speculative=speculative).sources
     by_name = {d.name: d for d in specs}
     dtypes = {"bf16": torch.bfloat16, "f32": torch.float32, "u8": torch.float8_e4m3fn, "i64": torch.int64}
     rng = torch.Generator().manual_seed(args.seed)

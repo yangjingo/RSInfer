@@ -43,6 +43,22 @@
 
 新配置在 32768 输入、1 输出的冷样本上完成一次约 12.26 s 的 TTFT 测量，对应的对照组和多轮结果待补。独立试验使用 `--kv-dtype fp8` 和 3 GiB 的 `model.qwen4_dense_w8_bytes`，以运行时重打包方式新增低行数投影的 INT8 副本，原始官方权重和 BF16 张量供默认配置及 prefill 继续使用。该试验在 512/64 的 C1、C4、C8 下分别达到 24.57、55.69、79.85 tok/s。与上游对拍时这组设置仍有生成差异，默认的 BF16 KV 和原精度投影适合作为验收起点。
 
+## MTP=2 复验
+
+从同一官方 checkpoint 读取 `mtp.layers.0` 和草稿投影。草稿使用最终 HC mixer 前的多流隐状态，复用目标模型的 embedding 与输出头。验证步为目标输入和两枚草稿，GDN 的卷积窗口及递归状态按实际接受位置提交。QSA 原始索引历史随页写入，位置上界由验证接受结果决定。PLE 的检查点由每个验证 token 的独立历史恢复。
+
+CPU 随机 checkpoint 的六组提示与三路并发结果和无投机输出一致。官方全权重在 `gfx1151` 录制并执行了 1、2、4 行 verify/draft 图，`reason` 为空。实机探针观察到提交 1、2、3 个 token 及跨越前缀跟踪边界的提交。启用 `--overlap` 后，270 输出的请求在设备端准备并重放了 159 个验证步。探针已经撤除。
+
+以下各轮使用相同的 512 输入、64 输出和三轮样本，属于 4K 环境下的筛查。
+
+| MTP 配置 | C1 输出 tok/s | C4 总输出 tok/s |
+| --- | ---: | ---: |
+| RSInfer BF16 KV、原精度投影、完整草稿词表 | 21.82 | 61.46 |
+| RSInfer FP8 KV、3 GiB W8 副本、完整草稿词表、重叠 | 36.74 | 67.78 |
+| libstrix CPU 驻留 PLE、完整草稿词表、NPU 关闭 | 46.99 | 80.93 |
+
+RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。完整草稿词表的取舍由实测接受率决定，当前启动配方保持完整词表。
+
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
 ## 手动启动
@@ -62,6 +78,8 @@ python deploy/rsinfer.py serve "$QWEN4_FP8_DIR" \
   --max-rows 4 --max-slots 32 --token-budget 256 --mem-fraction 0.73 \
   --cuda-graph required --graph-buckets 1 2 4 --graph-memory-bytes 2147483648
 ```
+
+验收 MTP=2 时在同一命令追加 `--speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-num-draft-tokens 3`。图日志应包含 `verify: true`、`draft: true`。使用运行时投影副本的复测再追加 `--kv-dtype fp8 --set model.qwen4_dense_w8_bytes=3221225472 --overlap`。
 
 启动后检查 `host-a/snapshots/.run/worker-*/log` 最后一条 `core.plan:`，`cuda_graph.buckets` 应为 `[1, 2, 4]` 且 `reason` 为空。以下使用固定 prompt 样本检查实际请求后再测并发。
 
