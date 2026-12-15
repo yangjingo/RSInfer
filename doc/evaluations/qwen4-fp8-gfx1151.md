@@ -1,6 +1,6 @@
 # Qwen4 FP8 在 AMD 495 上的实测与验收
 
-2026-12-15 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md)
+2026-12-16 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md)
 
 ## 可复现环境
 
@@ -65,7 +65,7 @@ RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。�
 
 冻结语料的上游 vLLM 配置使用 33792 上下文、16 序列、2048 prefill token budget、FP8 KV 和前缀缓存。启动日志确认 PLE 表为主机 pinned 内存，已录制五档完整图及七档分段图。vLLM 显示 2,155,929 个 KV token 的估算容量，RSInfer 矩阵设置为 2800 个 64-token 页。两边的前缀缓存实现及容量口径各自记录。
 
-上游 FP8 KV 无投机配置完成 25/25 个场景，均返回约定的输入和输出 token 数。相同语料下，RSInfer MTP=2 基线 `b6e6b6f`在 11 个冷 prefill 场景中获得上游的 3.42–5.08 倍输入吞吐，在 14 个解码场景中获得 2.32–4.09 倍输出吞吐。两组的投机与 PLE 驻留配置各异，等投机模式的验收另用对应矩阵。上下文布局和内存口径也随各自引擎单独记录。
+上游 FP8 KV 无投机配置完成 25/25 个场景，均返回约定的输入和输出 token 数。相同语料下，RSInfer MTP=2 基线 `b6e6b6f` 在 11 个冷 prefill 场景中获得上游的 3.42–5.08 倍输入吞吐，在 14 个解码场景中获得 2.32–4.09 倍输出吞吐。两组的投机与 PLE 驻留配置各异，等投机模式的验收另用对应矩阵。上下文布局和内存口径也随各自引擎单独记录。
 
 | 场景 | vLLM 无投机 | RSInfer MTP=2 |
 | --- | ---: | ---: |
@@ -91,9 +91,50 @@ QSA 索引评分在大行数解码图直接访问可见压缩页，在多请求 
 
 HC 融合 attention 残差注入和下一次归一化。低行数解码可复用 W8 配额内为 MLP 混合生成的运行时副本。BF16 算子对照的混合输出逐值一致，W8 的该组最大绝对差为 0.0078125。启用 3 GiB 配额的全模型 MTP 配置实际声明约 2.17 GiB W8 副本。热切换后的 512/256 C1、C4、C16 为 41.18、84.28、171.58 tok/s，8192/256 C4 为 42.89 tok/s。同一组 512/256 C1 的 TTFT p95 从 413 ms 变为 528 ms，C4 的 TPOT p95 从 47.31 ms 变为 53.20 ms。原始数据见 `hc-mix-gpu-check.log` 和 `matrix/hc-qsa-mtp2-check/`。
 
+### libstrix 的 MTP=2 同机对照
+
+libstrix 使用固定 ROCm 优化镜像，33792 上下文、16 序列、2048 chunk budget、FP8 KV、CPU pinned PLE、2 GiB W8 副本上限及 0.70 设备内存配额。关闭 NPU，启动日志确认 prefill 分段图与完整图、decode 完整图，以及 932,659 个估算 KV token。25/25 个场景返回约定 token 数。服务累计验证 76,986 枚草稿，接受 55,686 枚，每个验证步平均推进 2.45 枚 token。系统级 GTT 与 VRAM 同时采样的合计峰值约 77.05 GiB。全量日志和指标见 `strix-matrix-mtp2-container.log`、`strix-matrix-mtp2-metrics.txt` 和 `matrix/strix-matrix-mtp2/`。
+
+| 场景 | RSInfer | libstrix | RSInfer 版本 |
+| --- | ---: | ---: | --- |
+| 512/1，C1 输入吞吐 | 1,494.86 tok/s | 2,157.49 tok/s | `b6e6b6f` |
+| 8192/1，C1 输入吞吐 | 2,476.27 tok/s | 2,697.19 tok/s | QSA 共享选块 |
+| 32768/1，C1 输入吞吐 | 2,093.87 tok/s | 2,478.37 tok/s | QSA 索引评分 |
+| 512/256，C1 输出吞吐 | 41.18 tok/s | 51.24 tok/s | HC 融合 |
+| 512/256，C4 输出吞吐 | 84.28 tok/s | 104.60 tok/s | HC 融合 |
+| 512/256，C16 输出吞吐 | 171.58 tok/s | 168.68 tok/s | HC 融合 |
+| 8192/256，C16 输出吞吐 | 54.78 tok/s | 51.27 tok/s | QSA 索引评分 |
+| 32768/256，C1 输出吞吐 | 11.55 tok/s | 11.74 tok/s | `b6e6b6f` |
+| 32768/256，C4 输出吞吐 | 12.46 tok/s | 16.21 tok/s | `b6e6b6f` |
+
+`b6e6b6f` 的完整矩阵中，32768/256 C1 达到 RFC 的吞吐、TTFT 和 TPOT 数值线，共 1/25 项。表中的后续优化来自分项复测，分别对应原始目录中的独立运行。512/256 C16 的 HC 配置虽达到输出吞吐线，TTFT p50 为 libstrix 的 1.22 倍。8192/256 C16 的 QSA 配置，TPOT p50 和 p95 分别为 libstrix 的 1.10 和 1.06 倍。两侧的 PLE 放置、W8 配额、KV 容量和图覆盖仍有差异，G4 待同配置复验。
+
+### libstrix 的无投机同机对照
+
+同一镜像关闭 MTP，保留 33792/16/2048、FP8 KV、主机 PLE、前缀缓存及 0.70 设备内存配额，完成 25/25 个场景。日志记录估算 KV 容量 1,343,523 token，以及最高约 76.54 GiB 系统级 GTT 与 VRAM 合计占用。完整数据见 `matrix/strix-matrix/`、`strix-matrix-container.log` 和 `strix-matrix-memory.jsonl`。
+
+| 场景 | RSInfer 无投机 | libstrix 无投机 | RSInfer / libstrix |
+| --- | ---: | ---: | ---: |
+| 512/1，C1 输入吞吐 | 1,473.68 tok/s | 2,189.12 tok/s | 0.67× |
+| 2048/1，C1 输入吞吐 | 2,635.82 tok/s | 3,184.90 tok/s | 0.83× |
+| 8192/1，C1 输入吞吐 | 2,446.82 tok/s | 2,128.94 tok/s | 1.15× |
+| 512/256，C1 输出吞吐，稳定选块 | 32.15 tok/s | 40.07 tok/s | 0.80× |
+| 512/256，C4 输出吞吐，稳定选块 | 75.08 tok/s | 92.03 tok/s | 0.82× |
+| 8192/256，C1 输出吞吐，稳定选块 | 18.70 tok/s | 28.35 tok/s | 0.66× |
+
+8192/1 C1 的 TTFT p50 和 p95 分别为 libstrix 的 0.87 和 0.90 倍，达到该场景的数值门槛。8192/256 C1 的 TPOT p50 为 41.42 ms，对照为 23.93 ms。两侧仍有 PLE 放置及 KV 容量差异，RSInfer 的完整无投机矩阵待复测。
+
 ### 8K 前缀命中和逐出
 
 两条不同后缀共享 8193 个输入 token。探针观察到两条命中均从位置 8192 执行剩余的 8 或 7 个 token。随后用 28 条独立的 8192-token 输入施加逐出压力，第一条重试从位置 0 开始并生成相同的 16 个 token，第二条从新建的 8192 检查点继续。第二条在并发命中和串行重试间的首个分歧是半角与全角逗号。把该分歧前的 token 固定后，带缓存与关闭缓存的同形 prefill 前八个候选和分数逐值相同，半角和全角逗号的分数为 21.625 和 21.500。两种调度的完整生成仍有差异。原始数据见 `prefix-hc-gpu.log`、`prefix-hc-positions.log` 和 `prefix-margin-topk.log`。探针已撤回，前缀缓存及五档 MTP 图已恢复。
+
+### 固定前缀精度和设备时间线
+
+RSInfer 和上游 nightly 关闭投机、采用 FP8 KV。对 9 条多语种、代码和长文本提示，以相同 token IDs 构造 45 个固定前缀，长度覆盖 5 至 8199。RSInfer 探针在冷前缀上记录 logits 前八名及 argmax，45 条均有记录，43 条与上游下一 token 完全相同。两条分歧的上游第一、二名相差 0 和 0.375 logit，RSInfer 的两组分差均为 0.125，且互换了前两名。对同一批前缀，libstrix 无投机有 42/45 条下一 token 与 RSInfer 完全相同，另一个分歧为 libstrix 的前两名并列。原始输出见 `parity-upstream-fp8-matched.json`、`parity-strix-nospec.json` 和 `hc-nospec-topk.log`，逐条比对见 `hc-nospec-parity-report.json` 和 `hc-nospec-vs-strix-parity-report.json`。这组比较尚需按 RFC 的同后端重复误差口径确认 G3。
+
+RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整 decode 图，保留约 106 MiB。单请求 39 个解码步的 CUDA event 中位数为 30.50 ms 设备时间，步间空隙为 0.054 ms。512-token prefill 的 GPU kernel 时间合计 315.48 ms，MoE 和 GDN 分别为 152.93 ms 和 84.21 ms。2048-token prefill 的 GPU kernel 时间合计 734.08 ms，MoE 和 GDN 分别为 282.93 ms 和 193.28 ms。两次 prefill 的 MoE 中，大头是原 FP8 专家矩阵乘法。探针数据见 `hc-nospec-timing.json`、`hc-nospec-decode-trace.json` 和 `hc-prefill-trace-summary.log`。
+
+解码 QSA 按可见压缩块做稳定选择，短序列的分数全为零时直接生成顺序 block ID。相同分数按较小 block ID 优先。GPU 测试在 1 行短输入、48 行短输入、混合长度、32K 长输入和含并列分数的输入上逐值对齐 PyTorch，图回放结果也一致。48 行短输入的选择算子从 477 µs 降到 4.65 µs，48 行长输入从 566 µs 降到 313 µs。全模型无投机的 512/256 C1、C4 分别从 27.04、54.96 提到 32.15、75.08 tok/s，C4 TPOT p95 从 82.05 降至 51.71 ms。测试与撤回均核实了五档完整图。原始数据见 `qsa-picker-gpu-check.log` 和 `matrix/qsa-picker-nospec/`。
 
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 

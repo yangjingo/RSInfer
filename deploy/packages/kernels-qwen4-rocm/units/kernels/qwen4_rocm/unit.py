@@ -23,7 +23,7 @@ class Unit:
         from .ops import (StrixMoe, gdn_commit, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill,
                           gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_inject_mix, hc_mix, hc_norm,
                           paged_sparse_gqa)
-        from .qsa import expand, paged_index_score
+        from .qsa import expand, paged_index_score, select
 
         catalog = ctx.use("kernels.catalog@1")
         solutions: tuple[tuple[str, KernelFn, str, dict[str, list[int]], str, bool], ...] = (
@@ -44,6 +44,7 @@ class Unit:
              {"bf16": [1], "hidden": [2048], "streams": [4], "hc_rank": [256]}, "libstrix ABI 12 and Triton ROCm", True),
             ("qwen4.paged_index_score@1", paged_index_score, "qsa:paged_index_score",
              {"bf16": [1], "index_dim": [128], "index_heads": [4]}, "Triton ROCm and libstrix ABI 12", True),
+            ("qwen4.qsa_select@1", partial(select, catalog), "qsa:select", {"ordered_topk": [1]}, "Triton ROCm", True),
             ("qwen4.qsa_expand@1", expand, "qsa:expand", {"ordered_topk": [1]}, "libstrix ABI 12", True),
             ("qwen4.paged_sparse_gqa@1", paged_sparse_gqa, "ops:paged_sparse_gqa",
              {"bf16": [1], "kv_native": [1], "head_dim": [256], "heads": [16], "kv_heads": [2]}, "libstrix ABI 12", True),
