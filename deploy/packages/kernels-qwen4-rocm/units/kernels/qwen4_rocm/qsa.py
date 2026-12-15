@@ -138,8 +138,8 @@ def _sort_visible(scores, selected, visible, count: tl.constexpr, tile: tl.const
 
 
 @triton.jit
-def _select_small_rows(scores, positions, selected, groups: tl.constexpr, stride_s: tl.constexpr,
-                       ratio: tl.constexpr, count: tl.constexpr, tile: tl.constexpr):
+def _select_rows(scores, positions, selected, groups: tl.constexpr, stride_s: tl.constexpr,
+                 ratio: tl.constexpr, count: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(0)
     visible = tl.minimum(tl.maximum(tl.load(positions + row) + 1, 0) // ratio, groups)
     scores += row * stride_s
@@ -160,15 +160,15 @@ def _select_small_rows(scores, positions, selected, groups: tl.constexpr, stride
 
 
 def select(catalog, scores: torch.Tensor, positions: torch.Tensor, ratio: int, count: int) -> torch.Tensor:
-    """Select stable block IDs for decode-sized batches without sorting all-zero short rows."""
+    """Select stable block IDs for sparse prefill and decode batches."""
     rows, groups = scores.shape
-    if (count != 512 or not count <= groups <= 16384 or rows > 64 or scores.dtype != torch.float32
+    if (count != 512 or not count <= groups <= 16384 or rows > 2048 or scores.dtype != torch.float32
             or scores.stride(1) != 1 or not positions.is_contiguous()):
         return catalog.resolve("reference.qwen4.qsa_select@1")(scores, positions, ratio, count)
     result = positions.new_empty((rows, count), dtype=torch.int32)
     if rows:
-        _select_small_rows[(rows,)](scores, positions, result, groups, scores.stride(0), ratio,
-                                   count, triton.next_power_of_2(groups), num_warps=16)
+        _select_rows[(rows,)](scores, positions, result, groups, scores.stride(0), ratio,
+                             count, triton.next_power_of_2(groups), num_warps=16)
     return result
 
 

@@ -146,6 +146,8 @@ RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整
 
 QSA 解码选择按可见块数选用 1024、4096 或完整容量的 tile，在其中做稳定 top-k。GPU 单算子测试与原实现逐值一致，覆盖短序列、8K、32K、混合长度、并列分数和图回放。8K 单行用时从 111.58 µs 降到 18.49 µs，48 行混合长度从 305.08 µs 降到 103.09 µs。全模型 8192/256 C1 的新实现、原实现及恢复后的新实现分别为 24.72、23.02、22.85 tok/s，TPOT p50 分别为 28.80、31.36、29.93 ms。第三组采样有同机 GPU 进程加入，首轮吞吐差值受环境影响。每次热切换均重录并核实了五档必需图。原始数据见 `qsa-active-explicit-gpu-check.log`、`adaptive-qsa-nospec-clocks.jsonl` 和 `matrix/adaptive-qsa-{first,stable,restored}/`。
 
+稳定 top-k 也覆盖最多 2048 行的稀疏 prefill。十组 512 或 2048 行的 GPU 测试覆盖 4K 至 33,792 上下文，选块 ID 与参照结果逐值相同，图回放一致。2048 行、8192 上下文的选块约从 1.37 ms 降到 0.40 ms，32768 上下文从 6.83 ms 降到 2.63 ms，33,792 上下文约为 7.07 和 7.00 ms。原始数据见 `qsa-prefill-select-gpu-check.log`。
+
 另一个候选为 GDN 大输入投影、QSA 查询投影和共享专家 down 投影生成连续 `[K, N]` 的 BF16 转置副本，额外占用约 1.79 GiB。512、2048、8192、32768 输入的单请求冷 prefill 分别测得 1,760.93、2,954.69、2,382.85、2,559.93 tok/s。原布局对照为 1,540.88、2,462.00、2,593.96、2,412.02 tok/s。8K 候选组观测到同机 GPU 活动，需配对复测。固定前缀仍有 44/45 条与上游下一 token 一致，差异出现在一个 512-token 输入，双方前两名互换，分差分别为 0.125 和 0.1875 logit。原始数据见 `matrix/kmajor-qsa-nospec/`、`kmajor-qsa-nospec-clocks.jsonl` 和 `kmajor-qsa-nospec-parity-report.json`。
 
 将约 19.1 GiB 的 PLE FP8 表放入主机 pinned 内存后，无投机成功启动 20,992 个 64-token 页，得到 1,343,488 个可用逻辑 token。libstrix 同档为 1,343,523 个估算 KV token。至少 8192 个行索引的 prefill lookup 先在主机聚集，再传回设备。解码图直接读取映射的主机内存。该候选在 512、2048、8192、32768 输入的无投机 C1 冷 prefill 分别测得 1,567.56、2,708.54、2,571.00、2,354.38 tok/s。512/256 无投机 C1、C4 测得 31.54、73.05 tok/s。原始数据见 `matrix/host-ple-staged-nospec/` 和 `host-ple-staged-nospec-plan.log`。
