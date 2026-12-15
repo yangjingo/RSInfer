@@ -1,0 +1,22 @@
+[package]
+name = "kernels-qwen4-rocm"
+version = "0.1.0"
+category = "kernel"
+description = "Qwen4 gfx1151 kernel solutions using libstrix HIP and ROCm Triton."
+tags = ["qwen4", "rocm", "gfx1151", "fp8"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cuda"]
+archs = ["gfx1151"]
+python_packages = ["strix", "triton"]
+
+[provides]
+capabilities = ["op.pack.qwen4.rocm@1"]
+
+[requires]
+packages = ["kernels-qwen4", "kernels-reference"]
+
+[entry]
+units_root = "units"

@@ -1,0 +1,33 @@
+[package]
+name = "qwen4"
+version = "0.1.0"
+category = "model"
+description = "Qwen4 FP8 text model with QSA, GDN and n-gram embeddings."
+tags = ["qwen4", "fp8", "qsa", "rocm"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["model@1", "layers.qwen4@1", "state.qwen4.aux@1"]
+capabilities = ["model@1", "model.qwen4@1"]
+models = ["Qwen4MoeForConditionalGeneration"]
+
+[requires]
+packages = ["layers-common", "layers-std", "state-kv-paged", "state-gdn-slots", "kernels-qwen4"]
+capabilities = ["policy.order@1", "policy.compose@1", "op.pack.base@1"]
+
+[recommends]
+packages = ["kernels-qwen4-rocm"]
+
+[entry]
+units_root = "units"
+recipe = "recipe.py"
+
+[verify]
+pytest = ["tests/test_config.py"]
+
+[adapt]
+design = "DESIGN.md"

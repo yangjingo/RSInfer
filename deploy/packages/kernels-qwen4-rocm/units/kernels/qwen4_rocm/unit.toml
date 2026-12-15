@@ -1,0 +1,8 @@
+[unit]
+id = "kernels.qwen4_rocm"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.qwen4_rocm.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]

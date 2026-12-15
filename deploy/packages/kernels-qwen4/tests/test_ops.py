@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'units'))
-from kernels.qwen4 import ops
+from kernels.qwen4 import decoder, ops
 
 
 def test_fp8_tail_and_linear():
@@ -21,20 +21,35 @@ def test_fp8_tail_and_linear():
         ops.block_dequant(w,s,2)
 
 
-def test_hc_mix_and_inject():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hc_mix_and_inject(dtype: torch.dtype) -> None:
     torch.manual_seed(3)
     r = torch.randn(3,4,8)
-    n = F.normalize(r,dim=-1) * 8**0.5
-    down,up,inject = torch.randn(6,32),torch.randn(32,6),torch.randn(4,32)
+    n = (F.normalize(r, dim=-1) * 8 ** 0.5).to(dtype)
+    r = r.to(dtype)
+    down, up, inject = (torch.randn(shape).to(dtype) for shape in ((6, 32), (32, 6), (4, 32)))
     expected = []
     for row in n:
-        gates = (up @ F.silu(down @ row.flatten()/4)).sigmoid().reshape(4,8)
-        expected.append((gates*row).sum(0)/4)
+        activated = F.silu((down @ row.flatten()).float() / 4).to(dtype)
+        gates = (up @ activated).float().sigmoid().reshape(4, 8)
+        expected.append(((gates * row.float()).sum(0) / 4).to(dtype))
     mixed = ops.hc_mix(r,n,down,up)
     torch.testing.assert_close(mixed,torch.stack(expected))
     y = ops.hc_inject(r,n,mixed,inject)
     for i in range(3):
-        torch.testing.assert_close(y[i],r[i] + 2*(inject @ n[i].flatten()/4).sigmoid()[:,None]*mixed[i])
+        gate = 2 * ((inject @ n[i].flatten()).float() / 4).sigmoid()
+        torch.testing.assert_close(y[i], (r[i].float() + gate[:, None] * mixed[i]).to(dtype))
+
+
+def test_gdn_output_gate_is_sigmoid_after_normalization() -> None:
+    x = torch.tensor([[1.0, -3.0], [2.0, -2.0]], dtype=torch.bfloat16)
+    z = torch.tensor([[-2.0, 0.0], [1.0, -1.0]], dtype=x.dtype)
+    weight = torch.tensor([0.5, 2.0], dtype=x.dtype)
+    output = decoder.gdn_output_gate(x, z, weight, 1e-6)
+    value = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    expected = (value * weight.float() * z.float().sigmoid()).to(x.dtype)
+    torch.testing.assert_close(output, expected)
+    assert output[0, 1] != 0
 
 
 def test_ngram_eos_and_row_isolation():

@@ -1,0 +1,150 @@
+"""Device indices for QSA pages and request-local token histories."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import accumulate
+
+import torch
+
+from core.contracts.plan import PersistentBatch
+from core.contracts.records import BatchPlan
+from models.qwen4_states import SLOTS
+
+
+def device_index(values: list[int], device: torch.device) -> torch.Tensor:
+    host = torch.tensor(values, dtype=torch.long)
+    return host.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host
+
+
+@dataclass(frozen=True)
+class Prefill:
+    offsets: torch.Tensor
+    chunk_offsets: torch.Tensor
+    chunks: int
+    seeded: torch.Tensor
+    cutoffs: torch.Tensor
+    checkpoints: torch.Tensor
+    checkpoint_tokens: torch.Tensor
+    checkpoint_slots: torch.Tensor
+    finished: torch.Tensor
+    finished_slots: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Metadata:
+    lanes: torch.Tensor
+    starts: torch.Tensor
+    positions: torch.Tensor
+    pages: torch.Tensor
+    write_slots: torch.Tensor
+    history_slots: torch.Tensor
+    save_inputs: torch.Tensor
+    save_slots: torch.Tensor
+    longest: int
+    prefill: Prefill | None = None
+
+    @classmethod
+    def decode_bucket(cls, size: int, context: int, page: int, device: torch.device) -> Metadata:
+        lanes = torch.arange(size, device=device)
+        slots = torch.zeros_like(lanes)
+        pages = slots.new_zeros((size, (context + page - 1) // page))
+        return cls(lanes, lanes, slots.clone(), pages, slots.clone(), slots,
+                   lanes.repeat(2), slots.new_zeros(2 * size), context)
+
+    def update_decode(self, batch: PersistentBatch, plan: BatchPlan, page: int) -> None:
+        buffers = batch.binding.buffers()
+        table = buffers["req_to_token"]
+        size = self.lanes.numel()
+        rows = [int(row) for row in plan.rows.values()]
+        positions = [int(position) for position in plan.positions.values()]
+        padding = size - len(rows)
+        row_ids = device_index([row + 1 for row in rows] + [0] * padding, table.device)
+        self.positions.copy_(device_index(positions + [0] * padding, table.device))
+        self.pages.copy_(table[row_ids, :self.longest:page] // page)
+        self.write_slots.copy_(table[row_ids, self.positions])
+        self.history_slots.copy_(buffers[f"slots.{SLOTS}"][row_ids])
+        self.save_slots[:size].copy_(self.history_slots)
+        tracked, destinations, cutoffs = batch.track(SLOTS)
+        by_row = {row: lane for lane, row in enumerate(rows)}
+        saves = [0] * size
+        for row, destination, cutoff in zip(tracked, destinations, cutoffs, strict=True):
+            lane = by_row.get(row)
+            if lane is not None and positions[lane] + 1 == cutoff:
+                saves[lane] = destination + 1
+        self.save_slots[size:].copy_(device_index(saves, table.device))
+
+    @classmethod
+    def from_batch(cls, batch: PersistentBatch, plan: BatchPlan, page: int) -> Metadata:
+        buffers = batch.binding.buffers()
+        table = buffers["req_to_token"]
+        slot_map = buffers[f"slots.{SLOTS}"]
+        rows = [int(i) for i in plan.rows.values()]
+        counts = [int(i) for i in plan.num_tokens.values()]
+        before = [int(i) for i in plan.positions.values()]
+        ends = list(accumulate(counts))
+        starts = [0, *ends[:-1]]
+        longest = max((begin + length for begin, length in zip(before, counts, strict=True)), default=0)
+        device = table.device
+        row_index = device_index([i + 1 for i in rows], device)
+        lanes = device_index([i for i, length in enumerate(counts) for _ in range(length)], device)
+        positions = device_index([p for begin, length in zip(before, counts, strict=True)
+                                  for p in range(begin, begin + length)], device)
+        pages = table[row_index, :longest:page].long() // page
+        slots = slot_map[row_index].long()
+        tracked, destinations, cutoffs = batch.track(SLOTS)
+        by_row = {row: lane for lane, row in enumerate(rows)}
+        save_tokens: list[int] = []
+        save_slots: list[int] = []
+        cuts = [0] * len(rows)
+        checkpoints: list[int] = []
+        checkpoint_tokens: list[int] = []
+        checkpoint_slots: list[int] = []
+        finished: list[int] = []
+        finished_slots: list[int] = []
+        for row, dst, upto in zip(tracked, destinations, cutoffs, strict=True):
+            lane = by_row.get(row)
+            if lane is not None and before[lane] < upto <= before[lane] + counts[lane]:
+                keep = upto - before[lane]
+                token = starts[lane] + keep
+                save_tokens.append(token - 1)
+                save_slots.append(dst + 1)
+                if keep == counts[lane]:
+                    finished.append(lane)
+                    finished_slots.append(dst + 1)
+                else:
+                    cuts[lane] = keep
+                    checkpoints.append(lane)
+                    checkpoint_tokens.append(token)
+                    checkpoint_slots.append(dst + 1)
+        active = device_index([i for i, length in enumerate(counts) if length], device)
+        final = device_index([end - 1 for end, length in zip(ends, counts, strict=True) if length], device)
+        saves = torch.cat((final, device_index(save_tokens, device)))
+        targets = torch.cat((slots[active], device_index(save_slots, device)))
+        prefill = None
+        if plan.phase != "decode":
+            chunks = [0, *accumulate((n + 63) // 64 for n in counts)]
+            prefill = Prefill(device_index([0, *ends], device).int(), device_index(chunks, device).int(), chunks[-1],
+                              device_index(before, device) > 0, device_index(cuts, device).int(),
+                              device_index(checkpoints, device), device_index(checkpoint_tokens, device),
+                              device_index(checkpoint_slots, device), device_index(finished, device),
+                              device_index(finished_slots, device))
+        return cls(lanes, device_index(starts[:len(rows)], device), positions, pages,
+                   table[row_index[lanes], positions].long(), slots, saves, targets, longest, prefill)
+
+    def read_history(self, values: torch.Tensor, history: torch.Tensor, tokens: torch.Tensor, offsets: torch.Tensor,
+                     padding: int = 0) -> torch.Tensor:
+        """Read each predecessor from this step or the request slot, never from another row."""
+        lanes = self.lanes[tokens]
+        relative = tokens[:, None] - self.starts[lanes, None] + offsets[None, :]
+        absolute = self.positions[tokens, None] + offsets[None, :]
+        safe_tokens = (tokens[:, None] + offsets[None, :]).clamp(0, max(values.shape[0] - 1, 0))
+        old = history[self.history_slots[lanes, None], (relative + history.shape[1]).clamp(0, history.shape[1] - 1)]
+        suffix = (None,) * (values.ndim - 1)
+        recent = torch.where((relative >= 0)[(..., *suffix)], values[safe_tokens], old)
+        return torch.where((absolute >= 0)[(..., *suffix)], recent, padding)
+
+    def save_history(self, values: torch.Tensor, history: torch.Tensor, padding: int = 0) -> None:
+        offsets = torch.arange(1 - history.shape[1], 1, device=history.device)
+        saved = self.read_history(values, history, self.save_inputs, offsets, padding)
+        history[self.save_slots] = saved

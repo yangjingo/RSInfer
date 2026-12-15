@@ -25,19 +25,27 @@ def fp8_linear(x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, block: in
     return F.linear(x.float(), block_dequant(w, scales, block))
 
 
+def hc_norm(streams: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    values = streams.float()
+    norm = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
+    return (norm + norm * weight.reshape(streams.shape[-2:]).float()).to(streams.dtype)
+
+
 def hc_mix(residual: torch.Tensor, normed: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """[rows, streams, hidden] -> [rows, hidden], with precomputed RMS norm."""
     streams = residual.shape[-2]
     if normed.shape != residual.shape:
         raise ValueError("HC layout mismatch")
-    gate = torch.sigmoid(F.linear(F.silu(F.linear(normed.flatten(-2).float(), down.float()) / streams), up.float()))
-    return (gate.reshape_as(normed) * normed.float()).mean(-2)
+    low = F.linear(normed.flatten(-2), down)
+    activated = F.silu(low.float() / streams).to(low.dtype)
+    gate = F.linear(activated, up).float().sigmoid()
+    return (gate.reshape_as(normed) * normed.float()).mean(-2).to(residual.dtype)
 
 
 def hc_inject(residual: torch.Tensor, normed: torch.Tensor, output: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     streams = residual.shape[-2]
-    gate = 2 * torch.sigmoid(F.linear(normed.flatten(-2).float(), weight.float()) / streams)
-    return residual.float() + gate.unsqueeze(-1) * output.float().unsqueeze(-2)
+    gate = 2 * torch.sigmoid(F.linear(normed.flatten(-2), weight).float() / streams)
+    return (residual.float() + gate.unsqueeze(-1) * output.float().unsqueeze(-2)).to(residual.dtype)
 
 
 def ngram_hash(contexts: torch.Tensor, multipliers: torch.Tensor, sizes: torch.Tensor,

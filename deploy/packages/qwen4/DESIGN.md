@@ -1,20 +1,15 @@
-# Qwen4 model package 开发中
+# Qwen4 模型包
 
-本目录尚不能安装。这里仅有共享配置解析与 CPU 参考状态几何，并未提供 model@1、recipe 或 StateStore。
+`qwen4` 提供 `model@1`、启动配方和随机 checkpoint 生成器。`kernels-qwen4` 提供 Torch 参考实现，`kernels-qwen4-rocm` 提供 `gfx1151` 的 HIP 和 ROCm Triton 实现。当前服务覆盖 Qwen4-35B-A3B 的文本推理，使用官方 FP8 checkpoint、TP1 和无投机解码。
 
 ## 已验证的配置关系
 
 - 40 层，3 GDN + 1 QSA 循环；QSA block top-k = 2048/4 = 512。
 - PLE layer IDs 为 1-based；配置 [2] 实际在 zero-based layer 1（SGLang qwen4_exp.py blob 4f245b3a）。
 - GDN conv channels = 8192，temporal [32,128,128] FP32。
-- QSA CPU reference：KV 页与压缩 index 页的逻辑 token 边界对齐。pending raw key ring 与 PLE history 必须由 State Unit 管理，不可存在可热换 Logic Unit 中。
-- PLE history：ngram_size-1 个 token；short-conv dilation=ngram_size，历史长度 (kernel_size-1)*dilation=9。
+- 每个 QSA 层的压缩索引随 KV 页分配、复制及恢复。QSA 尚未压缩的 key 和 PLE 历史放进同一请求的 `gdn.slots` 检查点，由 `state.qwen4_aux` 持有。分块 prefill 中间的状态与解码步结束的状态使用同一套前缀账本。
+- PLE 保存 `ngram_size-1` 个历史 token，哈希按 EOS 截断。short-conv 的 dilation 为 `ngram_size`，历史长度为 `(kernel_size-1)*dilation=9`。
+- MoE 专家与 PLE 表按 E4M3 字节装载。专家 block scale 独立保存并由 MoE 算子读取。PLE 合并 128 个 shard 后按 n-gram 哈希查表。
+- 解码图按行数桶录制。QSA 页表、写入位置和历史槽位在重放前原地更新，额外行写入状态池保留的 padding 项。GDN 后端按 `-1` 槽位屏蔽额外行。
 
-## 待实现
-
-1. 将 StateSpec 转成真实 StateDecl，编写 qsa.index / qsa.pending / ple.slots StateStore，核验 slot 初始化、copy、track、prefix commit；EOS padding 不能用全零替代。
-2. 冻结真实 FP8 tensor index 与 PLE shard 布局，按 weight store 的 format/placement 声明加载，区分 BF16、block FP8、PLE scalar FP8。
-3. layers.qwen4 组合 kernel catalog、批处理元数据、QSA key pool、GDN、HC、PLE、共享与路由专家；models.qwen4 做 Assembly 和权重声明，不能绕过 core.plan。
-4. 随机小模型 checkpoint、实际 serve/curl 以及真实引擎的分块、并发、取消、prefix/rollback。
-
-本目录的 state_layout 是计划布局，不代表已经有可用 store、allocator 或 MTP commit。
+`state_layout` 保留移植前的逻辑状态几何。实际装配从 `units/models/qwen4_states.py` 生成 `StateDecl`。启动、硬件实测和 RFC 门禁状态见 [AMD 495 实测与验收](../../../doc/evaluations/qwen4-fp8-gfx1151.md)。
