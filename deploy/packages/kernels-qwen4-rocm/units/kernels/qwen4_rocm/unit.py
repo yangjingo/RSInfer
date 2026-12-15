@@ -40,7 +40,7 @@ class Unit:
              "libstrix ABI 12 and Triton ROCm", True),
             ("qwen4.hc_inject@1", hc_inject, "ops:hc_inject", {"bf16": [1], "hidden": [2048], "streams": [4]},
              "libstrix ABI 12 and Triton ROCm", True),
-            ("qwen4.paged_index_score@1", partial(paged_index_score, catalog), "qsa:paged_index_score",
+            ("qwen4.paged_index_score@1", paged_index_score, "qsa:paged_index_score",
              {"bf16": [1], "index_dim": [128], "index_heads": [4]}, "Triton ROCm and libstrix ABI 12", True),
             ("qwen4.qsa_expand@1", expand, "qsa:expand", {"ordered_topk": [1]}, "libstrix ABI 12", True),
             ("qwen4.paged_sparse_gqa@1", paged_sparse_gqa, "ops:paged_sparse_gqa",

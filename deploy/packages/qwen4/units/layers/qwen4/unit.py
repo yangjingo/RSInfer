@@ -274,6 +274,7 @@ class Layer:
             pool["index"][slots] = rotated
         if history is not None:
             meta.save_history(raw, history)
+        prefill_rows = meta.prefill.row_lengths if meta.prefill is not None else ()
         if meta.longest <= cfg.budget:
             ids = torch.arange(meta.longest, device=x.device, dtype=torch.int32).expand(x.shape[0], -1)
             ids = torch.where(ids <= meta.positions[:, None], ids, -1)
@@ -283,7 +284,7 @@ class Layer:
             query = self._index_rope(normed_q, positions)
             score = self.kernels(self.phase, "qwen4.paged_index_score@1")(
                 query, pool["index"], meta.pages, meta.lanes, self.page // cfg.ratio, meta.longest // cfg.ratio,
-                meta.positions, cfg.ratio, cfg.budget)
+                meta.positions, cfg.ratio, cfg.budget, prefill_rows)
             chosen = self.kernels(self.phase, "qwen4.qsa_select@1")(score, meta.positions, cfg.ratio, cfg.block_topk)
             ids = self.kernels(self.phase, "qwen4.qsa_expand@1")(chosen, meta.positions, cfg.ratio)
             if self.phase == "graph":
@@ -291,7 +292,8 @@ class Layer:
                 dense = torch.where(dense <= meta.positions[:, None], dense, -1)
                 ids = torch.where(meta.positions[:, None] < cfg.budget, dense, ids)
         output = self.kernels(self.phase, "qwen4.paged_sparse_gqa@1")(
-            q.reshape(-1, cfg.heads, cfg.head_dim), pool["k"], pool["v"], meta.pages, meta.lanes, ids, self.page)
+            q.reshape(-1, cfg.heads, cfg.head_dim), pool["k"], pool["v"], meta.pages, meta.lanes, ids, self.page,
+            prefill_rows)
         return self.linear(output.reshape(x.shape[0], cfg.heads * cfg.head_dim) * gate.sigmoid(),
                            weights, "self_attn.o_proj.weight")
 
@@ -321,8 +323,9 @@ class Layer:
         context = meta.read_history(conv_input, history, tokens, offsets)
         self._save_ple(layer, "ple_history", meta, conv_input, history)
         coefficients = weights[p + "conv1d.weight"].squeeze(1).T
-        conv = (context.float() * coefficients.float()).sum(1)
-        return (streams.float() + gated.float() + F.silu(conv).reshape_as(streams)).to(streams.dtype)
+        conv = (context.float() * coefficients.float()).sum(1).to(streams.dtype)
+        gated = gated + F.silu(conv).reshape_as(streams)
+        return streams + gated
 
     def _save_ple(self, layer: int, name: str, meta: Metadata, values: torch.Tensor, history: torch.Tensor,
                   padding: int = 0) -> None:

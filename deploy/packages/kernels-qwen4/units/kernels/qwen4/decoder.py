@@ -71,7 +71,8 @@ def moe_fp8(x: torch.Tensor, picked: torch.Tensor, factors: torch.Tensor, gate_u
 
 def paged_index_score(query: torch.Tensor, indexes: torch.Tensor, page_table: torch.Tensor,
                       lanes: torch.Tensor, entries: int, max_groups: int, positions: torch.Tensor,
-                      ratio: int, budget: int) -> torch.Tensor:
+                      ratio: int, budget: int,
+                      prefill_rows: tuple[tuple[int, int], ...] = ()) -> torch.Tensor:
     """Score visible compressed groups of rows that need sparse selection."""
     groups = torch.arange(max_groups, device=query.device)
     keys = page_table[lanes[:, None], groups[None, :] // entries] * entries + groups[None, :] % entries
@@ -88,7 +89,8 @@ def paged_index_score(query: torch.Tensor, indexes: torch.Tensor, page_table: to
 
 
 def paged_sparse_gqa(query: torch.Tensor, k: torch.Tensor, v: torch.Tensor, page_table: torch.Tensor,
-                     lanes: torch.Tensor, selected: torch.Tensor, page: int) -> torch.Tensor:
+                     lanes: torch.Tensor, selected: torch.Tensor, page: int,
+                     prefill_rows: tuple[tuple[int, int], ...] = ()) -> torch.Tensor:
     """Gather only selected physical rows and broadcast Q heads by KV group."""
     size, heads, dim = query.shape
     kv_heads = k.shape[1]

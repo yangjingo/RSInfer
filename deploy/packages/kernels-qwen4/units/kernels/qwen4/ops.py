@@ -74,9 +74,12 @@ def ngram_hash(contexts: torch.Tensor, multipliers: torch.Tensor, sizes: torch.T
 
 def ple_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Inputs key/query already group-normalized; value is one hidden vector."""
-    dot = (key.float() * query.float()).sum(-1, keepdim=True) / key.shape[-1] ** 0.5
+    dtype = key.dtype
+    products = (key.float() * query.float()).to(dtype)
+    dot = products.float().sum(-1, keepdim=True).to(dtype)
+    dot = (dot.float() / key.shape[-1] ** 0.5).to(dtype)
     gate = torch.sigmoid(dot.abs().clamp_min(1e-6).sqrt() * dot.sign())
-    return gate * value.float().unsqueeze(-2)
+    return gate * value.unsqueeze(-2)
 
 
 def ple_conv(x: torch.Tensor, history: torch.Tensor, weight: torch.Tensor, dilation: int) -> tuple[torch.Tensor, torch.Tensor]:

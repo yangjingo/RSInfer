@@ -16,10 +16,10 @@
 ## 开发门禁
 
 - G0。上游 nightly 已加载 33 个分片并完成单请求和 4 并发对测。libstrix 的 GPU 驻留 PLE 配方在权重后处理中触发设备余量保护，已记录其启动参数和 78–84 GiB 占用。CPU 驻留 PLE 表、NPU 关闭、W8 decode 副本上限 2 GiB 的配置已在本机跑通，完成无投机和 MTP=2 对测。33 个分片、权重 index 与实际 tokenizer 的 SHA-256 收录在 `.runs/amd-qwen4/checkpoint.sha256`。公开的 50.4 tok/s 与 MTP=2 的 73.1 tok/s 保留为外部参照。
-- G1。模型包可安装。CPU 小模型完成分块 prefill、重复前缀和并发请求，真实四层和完整 40 层均已启动。`pkg verify --pyright --pytest` 的四道门禁通过。
+- G1。模型包可安装。CPU 小模型完成分块 prefill、重复前缀和并发请求。MTP 流式连接收到三段文本后主动断开，对同一 145-token 输入再次请求，14 个生成 token 与取消前对照一致。真实四层和完整 40 层均已启动。`pkg verify --pyright --pytest` 的四道门禁通过。
 - G2。生产方案选择启用 FP8 MoE、BF16 paged QSA、GDN sigmoid 输出门、一体化解码卷积、packed recurrence、支持前缀检查点的 HIP GDN prefill，以及原 BF16 权重的低行数投影和融合 HC。完整模型以 `--cuda-graph required` 录制 `[1, 2, 4, 8, 16]`，占约 206 MiB，`reason` 为空。热改后重新录图并回放成功。
-- G3。对照均开启图时，英文、中文和 3072-token 稀疏输入的 8 个生成 token 一致。代码提示在 `n <= 1` 与 `n == 0` 处分歧，完整数值门禁待验证。3072-token 样本首次请求 3.90 s，同一输入复测 0.69 s，两次输出一致。原先的 GDN 故障源于第 0 层使用了错误的输出门，已修正为官方模型的 sigmoid。
-- G4。第一轮四步解码时间线中 `hipBLASLt` / Tensile GEMM 共 261.4 ms，Torch 逐元素算子约 74.1 ms，FP8 MoE 约 26.4 ms。低行数投影将 512/64 单请求从 10.78 提升至 15.08 tok/s。仍需完成等配置的完整负载矩阵及 MTP=2。
+- G3。逐层对拍定位了第 0 层 GDN 输出门差异，已按官方配置使用 sigmoid。早期图配置的英文、中文和 3072-token 稀疏输入各 8 个生成 token 与上游一致，代码提示在 `n <= 1` 与 `n == 0` 处分歧。后续启用 FP8 KV 和 W8 投影副本时，部分样本出现候选近似并列。例如英文提示首次分歧发生在 `France` 与 `Germany`，RSInfer 的前两名相差 0.125 logit。3072-token 样本首次请求 3.90 s，同一输入复测 0.69 s，两次输出一致。完整数值门禁待验证。
+- G4。第一轮四步解码时间线中 `hipBLASLt` / Tensile GEMM 共 261.4 ms，Torch 逐元素算子约 74.1 ms，FP8 MoE 约 26.4 ms。低行数投影将 512/64 单请求从 10.78 提升至 15.08 tok/s。各配置分开留存原始数据，追平以冻结负载的同口径测量为准。
 
 ## 同机筛查
 
@@ -59,6 +59,25 @@ CPU 随机 checkpoint 的六组提示与三路并发结果和无投机输出一�
 
 RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。完整草稿词表的取舍由实测接受率决定，当前启动配方保持完整词表。
 
+## 冻结负载矩阵
+
+矩阵使用 `.runs/amd-qwen4/acceptance/manifest.json`，SHA-256 为 `0c434281134fdb793dfadf40660974a04a269d8b2e055352b05c1bcd6e244503`。每个场景固定文本、实际 token 数和样本顺序。冷前缀的一次同并发预热和三轮计时各使用独立提示，输入长度由服务端返回的 token 数验证。原始样本、逐请求 TTFT、TPOT 和逐轮吞吐在 `.runs/amd-qwen4/matrix/`。
+
+基线提交 `b6e6b6f` 的 MTP=2 使用 33792 上下文、16 行、2048 token budget、FP8 KV、BF16 索引、88 GDN 槽、2800 KV 页、3 GiB W8 投影副本上限及 `--overlap`。`matrix-mtp-plan.log` 记录 1、2、4、8、16 行 verify/draft 图，以及 greedy verify，`reason` 为空。512 输入 / 256 输出的第一组中位数如下。
+
+| 并发 | 输出 tok/s | TTFT p50 / p95 | TPOT p50 / p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 41.30 | 0.385 / 0.391 s | 22.8 / 23.5 ms |
+| 4 | 80.05 | 0.817 / 1.087 s | 43.5 / 59.8 ms |
+| 8 | 102.61 | 1.840 / 1.870 s | 65.8 / 72.2 ms |
+| 16 | 134.53 | 3.264 / 4.009 s | 97.1 / 111.1 ms |
+
+基线 25 项均成功返回约定 token 数。8192 输入 / 256 输出的 C1、C4、C8、C16 总输出吞吐分别为 29.02、37.18、42.35、48.69 tok/s。32768 输入 / 256 输出的 C1 与 C4 分别为 11.55、12.46 tok/s。32K、C4 的首 token p95 为 70.41 秒。采样阶段系统级 GTT 与 VRAM 峰值合计约 80 GiB，包含驱动和同机进程占用。
+
+长 prefill 的 QSA 使用相邻查询共享选块的 HIP kernel。原 BF16 KV 直接读页，FP8 KV 在调用内展开当前请求的可见页。GPU 核对覆盖 BF16、FP8、多个不同长度请求、0 行及 32K 位置，和逐行注意力的最大绝对差为 0.0078125。热切换保留五档必需图并重新录制。冷前缀 8192 输入 C1 的 TTFT p50 从 4.60 秒降至 3.31 秒，32768 输入 C1 从 16.39 秒降至 15.28 秒。512 输入 C1 从 342 ms 变为 367 ms。原始数据见 `qsa-prefill-gpu-check.log` 和 `matrix/qsa-mtp2-check/`。
+
+QSA 索引评分在大行数解码图直接访问可见压缩页，在多请求 prefill 按请求调用 HIP kernel。对照 GPU PyTorch 参照，48 行解码的最大绝对分数差为 `1.43e-6`，1068 行混合长度 prefill 为 `2.86e-6`。算子计时分别从 4.44 ms 和 88.78 ms 降至 0.16 ms 和 0.92 ms。相同的五档 MTP 图从 394 MiB 降至 154 MiB。512/256 的 C1、C4、C16 分别为 40.44、82.33、146.28 tok/s，C16 比同语料基线高 8.7%。8192/256 的 C16 从 48.69 提升至 54.78 tok/s，TTFT p95 从 58.78 降至 53.66 秒。原始数据见 `qsa-score-gpu-check.log`、`qsa-score-live-plan.log` 和 `matrix/qsa-score-mtp2-check/`。
+
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
 ## 手动启动
@@ -80,6 +99,8 @@ python deploy/rsinfer.py serve "$QWEN4_FP8_DIR" \
 ```
 
 验收 MTP=2 时在同一命令追加 `--speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-num-draft-tokens 3`。图日志应包含 `verify: true`、`draft: true`。使用运行时投影副本的复测再追加 `--kv-dtype fp8 --set model.qwen4_dense_w8_bytes=3221225472 --overlap`。
+
+32K 输入、16 并发的矩阵复测使用 `--max-context 33792 --max-rows 16 --max-slots 88 --token-budget 2048 --set state.kv.pages=2800 --mem-fraction 0.78`，图桶改为 `--graph-buckets 1 2 4 8 16`，并使用上一段的 FP8 KV 和运行时投影配置。请求上限按总上下文计算，33792 为 32768 输入和 256 输出留有余量。
 
 启动后检查 `host-a/snapshots/.run/worker-*/log` 最后一条 `core.plan:`，`cuda_graph.buckets` 应为 `[1, 2, 4]` 且 `reason` 为空。以下使用固定 prompt 样本检查实际请求后再测并发。
 

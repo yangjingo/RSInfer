@@ -29,6 +29,7 @@ class Prefill:
     checkpoint_slots: torch.Tensor
     finished: torch.Tensor
     finished_slots: torch.Tensor
+    row_lengths: tuple[tuple[int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,8 @@ class Metadata:
                               device_index(before, device) > 0, device_index(cuts, device).int(),
                               device_index(checkpoints, device), device_index(checkpoint_tokens, device),
                               device_index(checkpoint_slots, device), device_index(finished, device),
-                              device_index(finished_slots, device))
+                              device_index(finished_slots, device),
+                              tuple((count, start + count) for start, count in zip(before, counts, strict=True)))
         return cls(lanes, device_index(starts[:len(rows)], device), positions, pages,
                    table[row_index[lanes], positions].long(), slots, saves, targets, longest, prefill,
                    verify_steps, device_index(verify_tracks, device) if verify_steps else None)

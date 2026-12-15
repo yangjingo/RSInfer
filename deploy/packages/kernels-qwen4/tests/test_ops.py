@@ -100,6 +100,18 @@ def test_ple_gate():
     torch.testing.assert_close(ops.ple_gate(k,q,v),expected)
 
 
+def test_ple_gate_materializes_bf16_intermediates():
+    generator = torch.Generator().manual_seed(33)
+    key = torch.randn(2, 4, 128, generator=generator).bfloat16()
+    query = torch.randn(2, 4, 128, generator=generator).bfloat16()
+    value = torch.randn(2, 128, generator=generator).bfloat16()
+    dot = (key * query).sum(-1, keepdim=True) / 128 ** 0.5
+    expected = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid() * value[:, None]
+    result = ops.ple_gate(key, query, value)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    assert not torch.equal(result, ops.ple_gate(key.float(), query.float(), value.float()).bfloat16())
+
+
 @pytest.mark.parametrize('pos',[0,2,3,4,7,8,15])
 def test_qsa_expansion_boundary(pos):
     blocks = torch.tensor([[0,1,2,-1]])

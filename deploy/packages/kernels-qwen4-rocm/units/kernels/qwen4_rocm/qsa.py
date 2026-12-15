@@ -1,5 +1,5 @@
 # type: ignore
-"""Decode-time QSA scoring over the causally visible compressed pages."""
+"""QSA scoring over the causally visible compressed pages."""
 
 import torch
 import triton
@@ -28,27 +28,33 @@ def _paged_scores(query, indexes, pages, lanes, positions, scores,
     tl.store(scores + token * groups + group, score * (width ** -0.5), group < groups)
 
 
-def paged_index_score(catalog, query: torch.Tensor, indexes: torch.Tensor, pages: torch.Tensor,
+def paged_index_score(query: torch.Tensor, indexes: torch.Tensor, pages: torch.Tensor,
                       lanes: torch.Tensor, entries: int, groups: int, positions: torch.Tensor,
-                      ratio: int, budget: int) -> torch.Tensor:
+                      ratio: int, budget: int,
+                      prefill_rows: tuple[tuple[int, int], ...] = ()) -> torch.Tensor:
     rows, heads, width = query.shape
     out = query.new_empty((rows, groups), dtype=torch.float32)
     if not out.numel():
         return out
-    if rows <= 8:
+    if not prefill_rows or rows <= 8:
         _paged_scores[(rows, triton.cdiv(groups, 16))](
             query, indexes, pages, lanes, positions, out, groups, entries, ratio, budget,
             query.stride(0), query.stride(1), pages.stride(0), heads, width, 16, num_warps=4)
         return out
-    if pages.shape[0] == 1:
-        visible = positions.new_empty((rows,), dtype=torch.int32)
-        torch.ops.strix.qsa_indexer_bf16(out, visible, query, indexes.view(-1, entries, 1, width),
-                                        pages[0].int().contiguous(), positions, (positions[-1:] + 1).int(),
-                                        ratio, width ** 0.5)
-        columns = torch.arange(groups, device=query.device)[None, :]
-        return out.masked_fill_((positions[:, None] < budget) | (columns >= visible[:, None]), 0.0)
-    reference = catalog.resolve("reference.qwen4.paged_index_score@1")
-    return reference(query, indexes, pages, lanes, entries, groups, positions, ratio, budget)
+    # The HIP operator writes only causally visible columns for one request.
+    out.zero_()
+    visible = positions.new_empty((rows,), dtype=torch.int32)
+    table = pages.int().contiguous()
+    cache = indexes.view(-1, entries, 1, width)
+    begin = 0
+    for lane, (count, length) in enumerate(prefill_rows):
+        end = begin + count
+        if count and length > budget:
+            torch.ops.strix.qsa_indexer_bf16(out[begin:end, :length // ratio], visible[begin:end], query[begin:end],
+                                            cache, table[lane], positions[begin:end], (positions[end - 1:end] + 1).int(),
+                                            ratio, width ** 0.5)
+        begin = end
+    return out.masked_fill_(positions[:, None] < budget, 0.0)
 
 
 def expand(blocks: torch.Tensor, positions: torch.Tensor, ratio: int) -> torch.Tensor:

@@ -64,15 +64,32 @@ class StrixMoe:
 
 
 def paged_sparse_gqa(query: torch.Tensor, k: torch.Tensor, v: torch.Tensor, page_table: torch.Tensor,
-                     lanes: torch.Tensor, selected: torch.Tensor, page: int) -> torch.Tensor:
+                     lanes: torch.Tensor, selected: torch.Tensor, page: int,
+                     prefill_rows: tuple[tuple[int, int], ...] = ()) -> torch.Tensor:
     output = torch.empty_like(query)
+    if not query.shape[0]:
+        return output
     row_indices, pages, requests = selected.int().contiguous(), page_table.int().contiguous(), lanes.int().contiguous()
     keys, values = k.unflatten(0, (-1, page)), v.unflatten(0, (-1, page))
-    if k.dtype == torch.uint8:
-        torch.ops.strix.qsa_decode_fp8(output, query, keys.view(torch.float8_e4m3fn), values.view(torch.float8_e4m3fn),
-                                     row_indices, pages, requests)
-    else:
-        torch.ops.strix.qsa_rows_attn_bf16(output, query, keys, values, row_indices, pages, requests)
+    fp8 = k.dtype == torch.uint8
+    if fp8:
+        keys, values = keys.view(torch.float8_e4m3fn), values.view(torch.float8_e4m3fn)
+    row_attention = torch.ops.strix.qsa_decode_fp8 if fp8 else torch.ops.strix.qsa_rows_attn_bf16
+    min_rows = 512 if fp8 else 128
+    pending = begin = 0
+    for lane, (count, length) in enumerate(prefill_rows):
+        end = begin + count
+        if count >= min_rows and length <= 49152:
+            if pending < begin:
+                row_attention(output[pending:begin], query[pending:begin], keys, values, row_indices[pending:begin],
+                              pages, requests[pending:begin])
+            torch.ops.strix.qsa_union_attn_bf16(output[begin:end], query[begin:end], keys, values,
+                                               row_indices[begin:end], pages[lane, :(length + page - 1) // page],
+                                               length if fp8 else 0)
+            pending = end
+        begin = end
+    if pending < query.shape[0]:
+        row_attention(output[pending:], query[pending:], keys, values, row_indices[pending:], pages, requests[pending:])
     return output
 
 
