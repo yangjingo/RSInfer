@@ -15,8 +15,9 @@ from core.contracts.records import BatchPlan, Column
 from layers.qwen4.metadata import Metadata
 from models.qwen4_config import Qwen4Config, state_layout
 from models.qwen4_states import PAGED, SLOTS, declarations as state_declarations
-from models.qwen4_weights import (CheckpointLoader, PLELayout, declarations as weight_declarations,
-                                 dense_w8_declarations, vocabulary_layout)
+from models.qwen4_weights import (PREFILL_KMAJOR, CheckpointLoader, PLELayout,
+                                 declarations as weight_declarations, dense_w8_declarations,
+                                 prefill_kmajor_declarations, vocabulary_layout)
 
 
 def config() -> dict[str, Any]:
@@ -64,9 +65,10 @@ def test_checkpoint_slices_use_bit_preserving_fp8() -> None:
                   gdn_k_heads=1, gdn_v_heads=2, gdn_k_dim=4, gdn_v_dim=4, index_dim=4)
     ple = {1: PLELayout((2,) * 16, 32, 3, 1)}
     decls = weight_declarations(cfg, ple, "bf16")
-    loader = CheckpointLoader(cfg, decls, ple)
+    prefill_slices, layouts = prefill_kmajor_declarations(decls, cfg)
+    loader = CheckpointLoader(cfg, decls, ple, prefill_kmajor=prefill_slices)
     dtypes = {"bf16": torch.bfloat16, "f32": torch.float32, "i64": torch.int64, "u8": torch.uint8}
-    buffers = {d.name: torch.zeros(d.shape, dtype=dtypes[d.format]) for d in decls}
+    buffers = {d.name: torch.zeros(d.shape, dtype=dtypes[d.format]) for d in [*decls, *layouts]}
     inputs = []
     marker = {"in_proj_b": 2, "in_proj_a": 3, "q_proj": 4, "k_proj": 5, "v_proj": 6, "index_qk_proj": 7}
     for source, destination in loader.sources.items():
@@ -83,6 +85,11 @@ def test_checkpoint_slices_use_bit_preserving_fp8() -> None:
     torch.testing.assert_close(ba[:, 0].float(), torch.tensor([2.0, 2.0, 3.0, 3.0]))
     qkv_index = buffers["layers.1.self_attn.qkv_index_proj.weight"]
     torch.testing.assert_close(qkv_index[:, 0].float(), torch.tensor([4.] * 16 + [5.] * 4 + [6.] * 4 + [7.] * 20))
+    assert {name.split(".")[-2] for name in prefill_slices} == {"qkv_index_proj", "in_proj_qkvzba", "down_proj"}
+    for name, rows in prefill_slices.items():
+        copy = buffers[name + PREFILL_KMAJOR]
+        assert copy.is_contiguous()
+        torch.testing.assert_close(copy, buffers[name][:rows].T, atol=0, rtol=0)
     table = buffers["layers.1.ple.ple_embedding.ngram_embedding.weight"].view(torch.float8_e4m3fn).float()
     expected = torch.tensor([1.0, 12.0, 23.0, 23.0]).to(torch.float8_e4m3fn).float()
     torch.testing.assert_close(table[[0, 11, 22, 31], 0], expected)

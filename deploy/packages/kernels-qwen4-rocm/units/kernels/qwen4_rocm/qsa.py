@@ -122,29 +122,41 @@ def paged_index_score(query: torch.Tensor, indexes: torch.Tensor, pages: torch.T
 
 
 @triton.jit
+def _sort_visible(scores, selected, visible, count: tl.constexpr, tile: tl.constexpr):
+    columns = tl.arange(0, tile)
+    values = tl.load(scores + columns, columns < visible, 0.0)
+    bits = tl.where(values == 0.0, 0.0, values).to(tl.uint32, bitcast=True)
+    sign: tl.constexpr = 0x80000000
+    ordered = tl.where((bits & sign) != 0, ~bits, bits ^ sign)
+    ordered = tl.where(values != values, 0xFFFFFFFF, ordered)
+    # Break equal-score ties by the lowest block ID, including negative zero.
+    keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint32)).to(tl.uint64)
+    keys = tl.topk(tl.where(columns < visible, keys, 0), count, descending=True)
+    ids = (0xFFFFFFFF - keys.to(tl.uint32)).to(tl.int32)
+    rank = tl.arange(0, count)
+    tl.store(selected + rank, tl.where(rank < visible, ids, -1))
+
+
+@triton.jit
 def _select_small_rows(scores, positions, selected, groups: tl.constexpr, stride_s: tl.constexpr,
                        ratio: tl.constexpr, count: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(0)
     visible = tl.minimum(tl.maximum(tl.load(positions + row) + 1, 0) // ratio, groups)
+    scores += row * stride_s
+    selected += row * count
     rank = tl.arange(0, count)
     unchanged = tl.full((), False, tl.int1)
     if visible <= count:
-        values = tl.load(scores + row * stride_s + rank, rank < visible, 0.0)
+        values = tl.load(scores + rank, rank < visible, 0.0)
         unchanged = tl.sum(((values != 0) & (rank < visible)).to(tl.int32), 0) == 0
     if unchanged:
-        tl.store(selected + row * count + rank, tl.where(rank < visible, rank, -1))
+        tl.store(selected + rank, tl.where(rank < visible, rank, -1))
+    elif tile > 1024 and visible <= 1024:
+        _sort_visible(scores, selected, visible, count, 1024)
+    elif tile > 4096 and visible <= 4096:
+        _sort_visible(scores, selected, visible, count, 4096)
     else:
-        columns = tl.arange(0, tile)
-        values = tl.load(scores + row * stride_s + columns, columns < visible, 0.0)
-        bits = tl.where(values == 0.0, 0.0, values).to(tl.uint32, bitcast=True)
-        sign: tl.constexpr = 0x80000000
-        ordered = tl.where((bits & sign) != 0, ~bits, bits ^ sign)
-        ordered = tl.where(values != values, 0xFFFFFFFF, ordered)
-        # Break equal-score ties by the lowest block ID, including negative zero.
-        keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint32)).to(tl.uint64)
-        keys = tl.sort(tl.where(columns < visible, keys, 0), descending=True)
-        ids = (0xFFFFFFFF - keys.to(tl.uint32)).to(tl.int32)
-        tl.store(selected + row * count + columns, tl.where(columns < visible, ids, -1), columns < count)
+        _sort_visible(scores, selected, visible, count, tile)
 
 
 def select(catalog, scores: torch.Tensor, positions: torch.Tensor, ratio: int, count: int) -> torch.Tensor:

@@ -17,6 +17,7 @@ LANGUAGE = "model.language_model."
 BLOCK = 128
 W8_CODES = ".w8_codes"
 W8_SCALES = ".w8_scales"
+PREFILL_KMAJOR = ".prefill_kmajor"
 
 
 def padded_columns(width: int) -> int:
@@ -55,6 +56,27 @@ def dense_w8_declarations(weights: Sequence[WeightDecl], byte_budget: int) -> tu
                            WeightDecl(decl.name + W8_SCALES, (rows, width // BLOCK), "bf16")))
             byte_budget -= size
     return names, packed
+
+
+def prefill_kmajor_declarations(
+    weights: Sequence[WeightDecl], cfg: Qwen4Config,
+) -> tuple[dict[str, int], list[WeightDecl]]:
+    """Lay out the profiled prefill weight slices as contiguous [K, N] BF16 matrices."""
+    widths = {
+        "in_proj_qkvzba.weight": cfg.conv_channels + cfg.gdn_v_heads * cfg.gdn_v_dim,
+        "qkv_index_proj.weight": 2 * cfg.heads * cfg.head_dim,
+        "shared_expert.down_proj.weight": cfg.hidden,
+    }
+    slices: dict[str, int] = {}
+    layouts: list[WeightDecl] = []
+    for decl in weights:
+        if not decl.name.startswith("layers.") or decl.format != "bf16":
+            continue
+        rows = widths.get(decl.name.split(".", 3)[-1])
+        if rows is not None:
+            slices[decl.name] = rows
+            layouts.append(WeightDecl(decl.name + PREFILL_KMAJOR, (decl.shape[1], rows), "bf16"))
+    return slices, layouts
 
 
 @dataclass(frozen=True)
@@ -209,10 +231,11 @@ class CheckpointLoader:
     def __init__(self, cfg: Qwen4Config, decls: Sequence[WeightDecl], ple: Mapping[int, PLELayout],
                  dense_w8: Sequence[str] = (),
                  quantize_w8: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
-                 speculative: bool = False) -> None:
+                 speculative: bool = False, prefill_kmajor: Mapping[str, int] | None = None) -> None:
         self.sources: dict[str, Destination] = {}
         self.dense_w8 = tuple(dense_w8)
         self.quantize_w8 = quantize_w8
+        self.prefill_kmajor = dict(prefill_kmajor or {})
         packed = packed_projections(cfg)
         draft_prefix = f"layers.{len(cfg.layers) - 1}."
         for decl in decls:
@@ -278,6 +301,10 @@ class CheckpointLoader:
         if missing:
             raise ValueError(f"Qwen4 checkpoint is missing {len(missing)} tensors: {sorted(missing)[:4]}")
         loaded = {entry.name for entry in self.sources.values()}
+        for name, rows in self.prefill_kmajor.items():
+            packed = name + PREFILL_KMAJOR
+            buffers[packed].copy_(buffers[name][:rows].T)
+            loaded.add(packed)
         if self.quantize_w8 is not None:
             for name in self.dense_w8:
                 codes, scales = self.quantize_w8(buffers[name])

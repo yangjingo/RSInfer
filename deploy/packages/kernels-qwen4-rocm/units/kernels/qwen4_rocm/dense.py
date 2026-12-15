@@ -47,7 +47,9 @@ def pack_w8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def project(cu_count: int, x: torch.Tensor, weight: torch.Tensor, w8_codes: torch.Tensor | None = None,
-            w8_scales: torch.Tensor | None = None) -> torch.Tensor:
+            w8_scales: torch.Tensor | None = None, *, prefill_weight: torch.Tensor | None = None) -> torch.Tensor:
+    if prefill_weight is not None:
+        return torch.mm(x, prefill_weight)
     if w8_codes is not None and w8_scales is not None and 0 < x.shape[0] <= 64:
         codes = w8_codes[:, :weight.shape[1]]
         if torch.ops.strix.dense_w8_skinny_ok(x.shape[0], codes.numel()):

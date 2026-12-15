@@ -16,12 +16,12 @@ from layers.qwen4.metadata import Metadata, device_index
 from layers.solutions import Kernels  # pyright: ignore[reportMissingImports] - provided by layers-common
 from models.qwen4_config import Qwen4Config
 from models.qwen4_states import SLOTS
-from models.qwen4_weights import W8_CODES, W8_SCALES
+from models.qwen4_weights import PREFILL_KMAJOR, W8_CODES, W8_SCALES
 
 
 DEFINITIONS = (
     "qwen4.moe_fp8@1", "qwen4.gdn_output_gate@1", "qwen4.linear@1", "qwen4.hc_norm@1", "qwen4.hc_mix@1",
-    "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1", "qwen4.ple_gate@1",
+    "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1", "qwen4.ple_lookup@1", "qwen4.ple_gate@1",
     "qwen4.paged_index_score@1", "qwen4.qsa_select@1", "qwen4.qsa_expand@1", "qwen4.paged_sparse_gqa@1",
 )
 ATTN_HC = "attn_hyper_connection."
@@ -192,16 +192,21 @@ class Layer:
         return self._mix(streams, weights, "")[0]
 
     def linear(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor], name: str) -> torch.Tensor:
-        codes = weights.get(name + W8_CODES) if self.phase != "prefill" else None
+        project = self.kernels(self.phase, "qwen4.linear@1")
+        if self.phase == "prefill":
+            return project(x, weights[name], prefill_weight=weights.get(name + PREFILL_KMAJOR))
+        codes = weights.get(name + W8_CODES)
         scales = weights.get(name + W8_SCALES) if codes is not None else None
-        return self.kernels(self.phase, "qwen4.linear@1")(x, weights[name], codes, scales)
+        return project(x, weights[name], codes, scales)
 
     def _project_parts(self, x: torch.Tensor, weights: Mapping[str, torch.Tensor], name: str,
                        widths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
         if self.phase == "prefill":
             # Keep the original GEMM shapes while sharing one weight allocation.
             linear = self.kernels(self.phase, "qwen4.linear@1")
-            return tuple(linear(x, part, None, None) for part in weights[name].split(widths, dim=0))
+            first, *tail = weights[name].split(widths, dim=0)
+            first_output = linear(x, first, prefill_weight=weights.get(name + PREFILL_KMAJOR))
+            return (first_output, *(linear(x, part) for part in tail))
         return self.linear(x, weights, name).split(widths, dim=-1)
 
     def _group_norm(self, streams: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -354,7 +359,8 @@ class Layer:
             contexts, weights[e + "layer_multipliers"], weights[e + "ngram_heads_vocab_sizes"],
             weights[e + "ngram_heads_offsets"], cfg.eos)
         table = weights[e + "ngram_embedding.weight"]
-        looked_up = table[ids].view(torch.float8_e4m3fn).to(streams.dtype).flatten(1)
+        rows = self.kernels(self.phase, "qwen4.ple_lookup@1")(table, ids, self.phase == "prefill")
+        looked_up = rows.view(torch.float8_e4m3fn).to(streams.dtype).flatten(1)
         emb = looked_up * weights[e + "ngram_embedding.weight_scale"]
         key = self.linear(emb, weights, p + "key_proj.weight").reshape_as(streams)
         value = self.linear(emb, weights, p + "value_proj.weight")

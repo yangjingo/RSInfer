@@ -16,4 +16,6 @@ config = ["model.hf_config", "model.dtype", "state.kv.page_size", "state.kv.dtyp
 
 [config]
 "model.qwen4_dense_w8_bytes" = { type = "int", default = 0, binding = "startup", doc = "Optional ROCm memory budget for derived INT8 decode projections; the checkpoint and BF16 weights are kept." }
+"model.qwen4_prefill_kmajor" = { type = "bool", default = false, binding = "startup", doc = "Reserve BF16 K-major copies of selected Qwen4 prefill projections on ROCm." }
+"model.qwen4_ple_host" = { type = "bool", default = false, binding = "startup", doc = "Place the immutable Qwen4 PLE FP8 table in pinned ROCm host memory at startup." }
 "model.qwen4_mtp_vocab_size" = { type = "int", default = 0, binding = "startup", doc = "Optional vocabulary prefix for MTP proposals; 0 uses the full shared head." }

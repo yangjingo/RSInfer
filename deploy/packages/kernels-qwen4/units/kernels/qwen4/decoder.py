@@ -37,7 +37,9 @@ def pack_dense_w8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def linear(x: torch.Tensor, weight: torch.Tensor, w8_codes: torch.Tensor | None = None,
-           w8_scales: torch.Tensor | None = None) -> torch.Tensor:
+           w8_scales: torch.Tensor | None = None, *, prefill_weight: torch.Tensor | None = None) -> torch.Tensor:
+    if prefill_weight is not None:
+        return torch.mm(x, prefill_weight)
     return F.linear(x, weight)
 
 

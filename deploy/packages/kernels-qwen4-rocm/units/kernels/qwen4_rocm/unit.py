@@ -23,6 +23,7 @@ class Unit:
         from .ops import (StrixMoe, gdn_commit, gdn_decode_conv, gdn_output_gate, gdn_packed_decode, gdn_prefill,
                           gdn_prefill_conv, gdn_track_states, gdn_verify_recurrent, hc_inject, hc_inject_mix, hc_mix, hc_norm,
                           paged_sparse_gqa)
+        from .ple import lookup_ple
         from .qsa import expand, paged_index_score, qk_norm_rope, select
 
         catalog = ctx.use("kernels.catalog@1")
@@ -36,6 +37,7 @@ class Unit:
             ("qwen4.gdn_prefill@1", gdn_prefill, "ops:gdn_prefill", {"bf16": [1], "gdn_v_dim": [128]}, "libstrix ABI 12", False),
             ("qwen4.linear@1", partial(project, properties.multi_processor_count), "dense:project",
              {"bf16": [1]}, "Triton ROCm and libstrix ABI 12", True),
+            ("qwen4.ple_lookup@1", lookup_ple, "ple:lookup_ple", {}, "Triton ROCm", True),
             ("qwen4.pack_dense_w8@1", pack_w8, "dense:pack_w8", {"bf16": [1]}, "libstrix ABI 12", False),
             ("qwen4.hc_norm@1", hc_norm, "ops:hc_norm", {"bf16": [1], "hidden": [2048]}, "libstrix ABI 12", True),
             ("qwen4.hc_mix@1", hc_mix, "ops:hc_mix", {"bf16": [1], "hidden": [2048], "streams": [4]},

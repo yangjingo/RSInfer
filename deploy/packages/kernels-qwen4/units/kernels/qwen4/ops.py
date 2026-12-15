@@ -81,6 +81,11 @@ def ngram_hash(contexts: torch.Tensor, multipliers: torch.Tensor, sizes: torch.T
     return torch.cat(result, dim=-1)
 
 
+def ple_lookup(table: torch.Tensor, ids: torch.Tensor, stage_host: bool = False) -> torch.Tensor:
+    """Gather unscaled PLE codes from a table on the indices' device."""
+    return table[ids]
+
+
 def ple_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Inputs key/query already group-normalized; value is one hidden vector."""
     dtype = key.dtype

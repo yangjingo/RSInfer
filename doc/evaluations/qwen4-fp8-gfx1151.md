@@ -144,6 +144,14 @@ RSInfer 无投机冷启动使用相同 33792/16/2048 配额，记录五档完整
 
 同一候选的 MTP=2 在 512/256 的 C1、C4、C16 分别达到 49.47、92.72、180.62 tok/s。libstrix 的对应结果为 51.24、104.60、168.68 tok/s。C1 的 TTFT p50 和 TPOT p95 分别为对照的 1.30 和 1.07 倍，C16 的 TTFT p50 为 1.27 倍。8192/256 C1 为 31.67 tok/s，对照为 35.90 tok/s。六项筛查的输出长度均符合约定，五档 verify、draft 图和 greedy verify 已核实。原始数据见 `matrix/phased-qsa-mtp2/` 和 `phased-qsa-mtp2-plan.log`。
 
+QSA 解码选择按可见块数选用 1024、4096 或完整容量的 tile，在其中做稳定 top-k。GPU 单算子测试与原实现逐值一致，覆盖短序列、8K、32K、混合长度、并列分数和图回放。8K 单行用时从 111.58 µs 降到 18.49 µs，48 行混合长度从 305.08 µs 降到 103.09 µs。全模型 8192/256 C1 的新实现、原实现及恢复后的新实现分别为 24.72、23.02、22.85 tok/s，TPOT p50 分别为 28.80、31.36、29.93 ms。第三组采样有同机 GPU 进程加入，首轮吞吐差值受环境影响。每次热切换均重录并核实了五档必需图。原始数据见 `qsa-active-explicit-gpu-check.log`、`adaptive-qsa-nospec-clocks.jsonl` 和 `matrix/adaptive-qsa-{first,stable,restored}/`。
+
+另一个候选为 GDN 大输入投影、QSA 查询投影和共享专家 down 投影生成连续 `[K, N]` 的 BF16 转置副本，额外占用约 1.79 GiB。512、2048、8192、32768 输入的单请求冷 prefill 分别测得 1,760.93、2,954.69、2,382.85、2,559.93 tok/s。原布局对照为 1,540.88、2,462.00、2,593.96、2,412.02 tok/s。8K 候选组观测到同机 GPU 活动，需配对复测。固定前缀仍有 44/45 条与上游下一 token 一致，差异出现在一个 512-token 输入，双方前两名互换，分差分别为 0.125 和 0.1875 logit。原始数据见 `matrix/kmajor-qsa-nospec/`、`kmajor-qsa-nospec-clocks.jsonl` 和 `kmajor-qsa-nospec-parity-report.json`。
+
+将约 19.1 GiB 的 PLE FP8 表放入主机 pinned 内存后，无投机成功启动 20,992 个 64-token 页，得到 1,343,488 个可用逻辑 token。libstrix 同档为 1,343,523 个估算 KV token。至少 8192 个行索引的 prefill lookup 先在主机聚集，再传回设备。解码图直接读取映射的主机内存。该候选在 512、2048、8192、32768 输入的无投机 C1 冷 prefill 分别测得 1,567.56、2,708.54、2,571.00、2,354.38 tok/s。512/256 无投机 C1、C4 测得 31.54、73.05 tok/s。原始数据见 `matrix/host-ple-staged-nospec/` 和 `host-ple-staged-nospec-plan.log`。
+
+合入上述布局后，从空工作区安装的 ROCm 模型包通过四道包门禁和 10 套测试，框架 Pyright 无错误，610 项测试通过。独立 CPU 四层 checkpoint 的无投机与 MTP=2 各完成三条串行、三条并发请求和流式取消后重试。两种模式返回相同的贪心文本。实测日志为 `amd-capacity-final-verification.log` 和 `amd-capacity-cpu-smoke.log`。
+
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
 ## 手动启动
@@ -167,6 +175,8 @@ python deploy/rsinfer.py serve "$QWEN4_FP8_DIR" \
 验收 MTP=2 时在同一命令追加 `--speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-num-draft-tokens 3`。图日志应包含 `verify: true`、`draft: true`。使用运行时投影副本的复测再追加 `--kv-dtype fp8 --set model.qwen4_dense_w8_bytes=3221225472 --overlap`。
 
 32K 输入、16 并发的矩阵复测使用 `--max-context 33792 --max-rows 16 --max-slots 88 --token-budget 2048 --set state.kv.pages=2800 --mem-fraction 0.78`，图桶改为 `--graph-buckets 1 2 4 8 16`，并使用上一段的 FP8 KV 和运行时投影配置。请求上限按总上下文计算，33792 为 32768 输入和 256 输出留有余量。
+
+同容量的 GPU-only 对照在 32K 矩阵配置上设置 `--set model.qwen4_ple_host=true`，内存配额设为 `--mem-fraction 0.70`，W8 投影副本上限设为 `--set model.qwen4_dense_w8_bytes=2147483648`。无投机使用 `--set state.kv.pages=20992`，MTP=2 使用 `--set state.kv.pages=14572`，分别与 libstrix 的 1,343,523 和 932,659 个估算 KV token 对齐到一个 64-token 页内。`model.qwen4_ple_host` 与 `model.qwen4_prefill_kmajor` 均是默认关闭的启动配置。启用可选 BF16 转置副本时追加 `--set model.qwen4_prefill_kmajor=true`。
 
 启动后检查 `host-a/snapshots/.run/worker-*/log` 最后一条 `core.plan:`，`cuda_graph.buckets` 应为 `[1, 2, 4]` 且 `reason` 为空。以下使用固定 prompt 样本检查实际请求后再测并发。
 
