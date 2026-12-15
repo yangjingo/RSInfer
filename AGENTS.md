@@ -64,6 +64,17 @@ uv run python tests/framework/formal/run.py --bootstrap --replay [--java /path/t
 
 已知与环境有关的失败：`ipc/test_streams.py::test_slow_consumer_blocks_the_producer[tcp]` 在 macOS 上偶发失败，Linux 和 CI 上正常。
 
+## 网络与代理
+
+- 本机直连 `github.com:443` 超时，拉取/推送必须走 HTTP 代理：`proxy.huawei.com:8080`（凭证从 shell 环境变量取，**不要写进仓库**）。
+- 经典坑：环境里 `http_proxy=` / `https_proxy=` 被设成了**空值**，而 git/curl 的**小写**变量优先于大写，空值会把 `HTTP_PROXY` / `HTTPS_PROXY` 覆盖掉，于是 git 以为没代理、直连超时。排查时先 `env | grep -i proxy`，必要时 `unset http_proxy https_proxy` 再跑。
+- 不想每次手动带代理，可在仓库里配（写进 `.git/config`，不会提交）：
+  ```sh
+  git config http.https://github.com/.proxy "http://<user>:<pass>@proxy.huawei.com:8080"
+  ```
+  或临时用 `git -c http.proxy=... clone/push ...`。
+- `proxyhk.huawei.com`（HK 代理）在本机**不可达**：DNS 解析到 `172.18.100.92`，该网段走的 docker 网桥 `br-dfcb7fb33727` 处于 linkdown，8080/443 均 `No route to host`。走 `172.18.0.0/16` 的代理都用不了，只能用 `proxy.huawei.com`（`172.19.90.131`，经 `vlan2` 出去）。
+
 ## 约定
 
 - 文档用中文；代码、注释、docstring 用英文。
