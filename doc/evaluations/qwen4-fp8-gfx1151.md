@@ -63,6 +63,8 @@ RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。�
 
 矩阵使用 `.runs/amd-qwen4/acceptance/manifest.json`，SHA-256 为 `0c434281134fdb793dfadf40660974a04a269d8b2e055352b05c1bcd6e244503`。每个场景固定文本、实际 token 数和样本顺序。冷前缀的一次同并发预热和三轮计时各使用独立提示，输入长度由服务端返回的 token 数验证。原始样本、逐请求 TTFT、TPOT 和逐轮吞吐在 `.runs/amd-qwen4/matrix/`。
 
+冻结语料的上游 vLLM 配置使用 33792 上下文、16 序列、2048 prefill token budget、FP8 KV 和前缀缓存。启动日志确认 PLE 表为主机 pinned 内存，已录制五档完整图及七档分段图。vLLM 显示 2,155,929 个 KV token 的估算容量，RSInfer 矩阵设置为 2800 个 64-token 页。两边的前缀缓存实现及容量口径各自记录。
+
 基线提交 `b6e6b6f` 的 MTP=2 使用 33792 上下文、16 行、2048 token budget、FP8 KV、BF16 索引、88 GDN 槽、2800 KV 页、3 GiB W8 投影副本上限及 `--overlap`。`matrix-mtp-plan.log` 记录 1、2、4、8、16 行 verify/draft 图，以及 greedy verify，`reason` 为空。512 输入 / 256 输出的第一组中位数如下。
 
 | 并发 | 输出 tok/s | TTFT p50 / p95 | TPOT p50 / p95 |
@@ -79,6 +81,10 @@ RSInfer 的草稿词表裁至 65536 后，同组 C1/C4 为 28.70/59.48 tok/s。�
 QSA 索引评分在大行数解码图直接访问可见压缩页，在多请求 prefill 按请求调用 HIP kernel。对照 GPU PyTorch 参照，48 行解码的最大绝对分数差为 `1.43e-6`，1068 行混合长度 prefill 为 `2.86e-6`。算子计时分别从 4.44 ms 和 88.78 ms 降至 0.16 ms 和 0.92 ms。相同的五档 MTP 图从 394 MiB 降至 154 MiB。512/256 的 C1、C4、C16 分别为 40.44、82.33、146.28 tok/s，C16 比同语料基线高 8.7%。8192/256 的 C16 从 48.69 提升至 54.78 tok/s，TTFT p95 从 58.78 降至 53.66 秒。原始数据见 `qsa-score-gpu-check.log`、`qsa-score-live-plan.log` 和 `matrix/qsa-score-mtp2-check/`。
 
 HC 融合 attention 残差注入和下一次归一化。低行数解码可复用 W8 配额内为 MLP 混合生成的运行时副本。BF16 算子对照的混合输出逐值一致，W8 的该组最大绝对差为 0.0078125。启用 3 GiB 配额的全模型 MTP 配置实际声明约 2.17 GiB W8 副本。热切换后的 512/256 C1、C4、C16 为 41.18、84.28、171.58 tok/s，8192/256 C4 为 42.89 tok/s。同一组 512/256 C1 的 TTFT p95 从 413 ms 变为 528 ms，C4 的 TPOT p95 从 47.31 ms 变为 53.20 ms。原始数据见 `hc-mix-gpu-check.log` 和 `matrix/hc-qsa-mtp2-check/`。
+
+### 8K 前缀命中和逐出
+
+两条不同后缀共享 8193 个输入 token。探针观察到两条命中均从位置 8192 执行剩余的 8 或 7 个 token。随后用 28 条独立的 8192-token 输入施加逐出压力，第一条重试从位置 0 开始并生成相同的 16 个 token，第二条从新建的 8192 检查点继续。第二条在并发命中和串行重试间的首个分歧是半角与全角逗号。把该分歧前的 token 固定后，带缓存与关闭缓存的同形 prefill 前八个候选和分数逐值相同，半角和全角逗号的分数为 21.625 和 21.500。两种调度的完整生成仍有差异。原始数据见 `prefix-hc-gpu.log`、`prefix-hc-positions.log` 和 `prefix-margin-topk.log`。探针已撤回，前缀缓存及五档 MTP 图已恢复。
 
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
