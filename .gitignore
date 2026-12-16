@@ -7,3 +7,5 @@ __pycache__/
 /oss_run_rsinfer_cuda_graph/
 /tests/test_ossrun.py
 /.ossrun-artifacts/
+# Engine run directory (`rsinfer serve --run`, default run/rsinfer): logs, snapshots, blobs.
+/run/

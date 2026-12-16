@@ -1,0 +1,2 @@
+# Proxy credentials for `pkg install` inside the container. Never commit this.
+proxy.env
