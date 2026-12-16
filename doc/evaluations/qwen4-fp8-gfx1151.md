@@ -1,6 +1,6 @@
 # Qwen4 FP8 在 AMD 495 上的实测与验收
 
-2026-12-16 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md)
+2026-12-16 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md) · [技术博客素材与证据索引](qwen4-fp8-gfx1151-blog-notes.md)
 
 ## 可复现环境
 
@@ -12,6 +12,20 @@
 | RSInfer ROCm 优化 | `ghcr.io/asf0/strix-vllm:0.3.4@sha256:a41ab508ebe960f6c542b29c2cfab0f685711a6c3b6e3fff64b2901b61cec3cb`，torch `2.14.0+rocm10.1.0`，HIP `7.16.26385`。RSInfer 直接调用独立 `strix` HIP 扩展和 ROCm Triton。 |
 | 通用包快照 | `rsinfer-packages` `71a35abd8eebbad4bac7c87556046989c4d6a3f6` |
 | 上游 vLLM 对照 | `nightly-rocm101@sha256:e114ba7582b967a613721e42898697969a44dd0c0ad502a2a9e0b80f8e2e2d26`，vLLM `0.35.0rc1.dev597+g2ef14f90f`，Transformers `5.26.0`，`VLLM_ROCM_USE_AITER=0`，TP1，文本服务，图已录制。 |
+
+## 开发与验证耗时
+
+时间为新加坡时间（UTC+8）。从 12 月 15 日 19:06:46 建立 AMD 分支到 12 月 16 日 05:08:26 提交 `68e3680`，跨度为 **10 小时 1 分 40 秒**。该时段涵盖分支和环境准备、实现、调试、竞品对照及验证。开发与测量交叉进行，提交时间无法单独计量编码工时。
+
+| 阶段 | 时间 | 墙钟耗时 | 依据 |
+| --- | --- | ---: | --- |
+| 建分支到官方 FP8 首次跑通后的提交 | 12 月 15 日 19:06:46–20:36:41 | 1 小时 29 分 55 秒 | 分支 reflog、`72968e2` |
+| 首次跑通后的优化、对照、复测与回归 | 12 月 15 日 20:36:41 至 16 日 05:08:26 | 8 小时 31 分 45 秒 | `72968e2` 至 `68e3680` |
+| 无投机 25 场景矩阵，含服务启动 | 12 月 16 日 03:05:11–03:43:00 | 37 分 49 秒 | `amd-capacity-acceptance.log` |
+| MTP=2 的 25 场景矩阵，含服务启动 | 12 月 16 日 03:43:04–04:18:17 | 35 分 13 秒 | `amd-capacity-acceptance.log` |
+| 最终框架与包验证 | 12 月 16 日 05:02:56–05:06:33 | 约 3 分 37 秒 | `amd-hc-final-verification.log` 的创建和末次写入时间 |
+
+两套 RSInfer 主矩阵从第一套开始到第二套完成共 1 小时 13 分 6 秒，属于上述 8 小时 31 分 45 秒的一部分。同一阶段还包括上游和 libstrix 的对照矩阵、算子微基准以及热切换与冷启动复验。
 
 ## 开发门禁
 
@@ -220,7 +234,7 @@ RSInfer 在主矩阵配置上单独把 prefill 预算提高到 4096。512、2K�
 
 ROCm Triton 的 GDN 解码、卷积及状态追踪裁自 SGLang `e838360`，保留上游许可证和来源。FP8 MoE、部分注意力及 GDN prefill 调用 libstrix `v0.3.4`。 [SGLang 许可证](https://github.com/sgl-project/sglang/blob/main/LICENSE) · [Flash Linear Attention 许可证](https://github.com/fla-org/flash-linear-attention/blob/e093346fe41fc498fbbbb8480f48023f98af151e/LICENSE) · [libstrix](https://github.com/asf0/libstrix/tree/v0.3.4)
 
-## 手动启动
+## 4K 冒烟启动
 
 从干净工作区按本节的 4K、4 序列、256 token budget 配方冷启动，无投机和 MTP=2 均完成四条串行、四条并发请求，各返回 16 个 token。两次均核实 BF16 KV、必需图 `[1, 2, 4]` 与空 `reason`，MTP=2 的 verify 和 draft 图均启用。四条串行请求中，MTP=2 与无投机有三条文本完全一致，中文提示首次分歧是第 12 个输出 token 的句号与逗号。英中文提示在不同并发形状下也有分歧，需结合固定前缀候选分数判断 G3。原始数据见 `amd-manual-bf16-smoke.log`、`amd-manual-bf16-*-plan.log` 和 `amd-manual-bf16-*-requests.json`。
 
@@ -242,12 +256,6 @@ python deploy/rsinfer.py serve "$QWEN4_FP8_DIR" \
 
 验收 MTP=2 时在同一命令追加 `--speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-num-draft-tokens 3`。图日志应包含 `verify: true`、`draft: true`。使用运行时投影副本的复测再追加 `--kv-dtype fp8 --set model.qwen4_dense_w8_bytes=3221225472 --overlap`。
 
-32K 输入、16 并发的矩阵复测使用 `--max-context 33792 --max-rows 16 --max-slots 88 --token-budget 2048 --set state.kv.pages=2800 --mem-fraction 0.78`，图桶改为 `--graph-buckets 1 2 4 8 16`，并使用上一段的 FP8 KV 和运行时投影配置。请求上限按总上下文计算，33792 为 32768 输入和 256 输出留有余量。
-
-同容量的 GPU-only 对照在 32K 矩阵配置上设置 `--set model.qwen4_ple_host=true`，内存配额设为 `--mem-fraction 0.70`，W8 投影副本上限设为 `--set model.qwen4_dense_w8_bytes=2147483648`。无投机使用 `--set state.kv.pages=20992`，MTP=2 使用 `--set state.kv.pages=14572`，分别与 libstrix 的 1,343,523 和 932,659 个估算 KV token 对齐到一个 64-token 页内。`model.qwen4_ple_host` 与 `model.qwen4_prefill_kmajor` 均是默认关闭的启动配置。启用可选 BF16 转置副本时追加 `--set model.qwen4_prefill_kmajor=true`。
-
-复测小批量 HC 融合时，追加 `--set model.qwen4_decode_hc_w8=true`，把 W8 配额设为 `--set model.qwen4_dense_w8_bytes=3221225472`。该启动选项使用剩余配额为可合并的 attention HC 投影建立成对副本，在最多八个执行行时使用融合路径。主矩阵和默认手动启动配方关闭该选项。
-
 启动后检查 `host-a/snapshots/.run/worker-*/log` 最后一条 `core.plan:`，`cuda_graph.buckets` 应为 `[1, 2, 4]` 且 `reason` 为空。以下使用固定 prompt 样本检查实际请求后再测并发。
 
 ```bash
@@ -261,3 +269,158 @@ python deploy/packages/qwen4/benchmark.py --url http://127.0.0.1:18147 \
 ```
 
 本机开发日志和测量数据在 `.runs/amd-qwen4/`。`bench-*.json` 是固定输入，`bench-*.tokens.json` 保存输入 token IDs，`wide-plan.log` 与 `fast-plan.log` 保存图及算子选择，`upstream-parity-4.json` 和 `fast-parity.json` 保存多语种与长序列的响应。`wide-*.json` 和 `fast-*.json` 分别对应上述两种 RSInfer 配置，`strix-host-ple-*.json` 对应 libstrix 的两种投机设置。运行日志随工作区保留。
+
+## 32K 主矩阵启动脚本
+
+在宿主机的仓库根目录运行。`QWEN4_FP8_DIR` 是官方 checkpoint 的宿主机绝对路径，容器内只读挂载为 `/model`。通用包注册表默认使用本机 `.runs/amd-qwen4/packages/packages`，也可通过 `RSINFER_PACKAGE_REGISTRY` 指定文首快照的 `packages/` 目录。端口默认绑定宿主机回环地址 `127.0.0.1:18156`。
+
+| 脚本参数 | 用途 | KV 页 | Prefill token budget | W8 副本上限 | 跨层 HC |
+| --- | --- | ---: | ---: | ---: | --- |
+| `nospec` | 无投机主矩阵 | 20,992 | 2,048 | 2 GiB | 关 |
+| `mtp2` | MTP=2 主矩阵 | 14,572 | 2,048 | 2 GiB | 关 |
+| `mtp2-hc` | 小批量 HC 冷启动复验 | 14,572 | 2,048 | 3 GiB | 开 |
+| `mtp2-prefill4096` | 512、2K、8K、32K 单请求冷 prefill 复测 | 14,572 | 4,096 | 2 GiB | 关 |
+
+各档均用 FP8 KV、BF16 索引、主机 PLE、BF16 转置副本和重叠调度。33,792 总上下文为 32,768 输入和 256 输出留有余量。每页 64 token，无投机和 MTP=2 分别与 libstrix 的 1,343,523 和 932,659 个估算 KV token 对齐到一页内。早期 QSA 和 HC 算子筛查另用 2,800 页、`--mem-fraction 0.78`、3 GiB W8 配额。
+
+将下面代码保存为 `start-qwen4-amd.sh`，用 `QWEN4_FP8_DIR=/绝对路径 bash start-qwen4-amd.sh mtp2` 启动。每次创建独立的装包工作区和运行目录。脚本退出成功时，HTTP 已就绪且五档图已核实。
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+profile=${1:-mtp2}
+port=${RSINFER_PORT:-18156}
+bench=.runs/amd-qwen4
+registry=${RSINFER_PACKAGE_REGISTRY:-$PWD/$bench/packages/packages}
+weights=${QWEN4_FP8_DIR:?Set QWEN4_FP8_DIR to the absolute checkpoint path}
+image=ghcr.io/asf0/strix-vllm:0.3.4@sha256:a41ab508ebe960f6c542b29c2cfab0f685711a6c3b6e3fff64b2901b61cec3cb
+run_id="$profile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+workspace="$bench/ws-repro-$run_id"
+run="$bench/run-repro-$run_id"
+container="rsinfer-qwen4-repro-$run_id"
+
+pages=14572
+budget=2048
+w8_bytes=2147483648
+hc=false
+spec=(--speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-num-draft-tokens 3)
+case "$profile" in
+  nospec) pages=20992; spec=() ;;
+  mtp2) ;;
+  mtp2-hc) w8_bytes=3221225472; hc=true ;;
+  mtp2-prefill4096) budget=4096 ;;
+  *) printf 'Unknown profile: %s\n' "$profile" >&2; exit 2 ;;
+esac
+
+test -f "$weights/config.json"
+registry=$(cd -- "$registry" && pwd -P)
+mkdir -p "$bench"
+docker run --rm --entrypoint python -v "$PWD:$PWD" -w "$PWD" \
+  -v "$registry:/package-registry:ro" "$image" deploy/rsinfer.py pkg install \
+  ./deploy/packages/qwen4 ./deploy/packages/kernels-qwen4 ./deploy/packages/kernels-qwen4-rocm \
+  --workspace "$workspace" --mode copy --offline --registry /package-registry \
+  --device cuda --arch gfx1151 --with-runtime strix --with-runtime triton
+
+docker run -d --name "$container" --device /dev/kfd --device /dev/dri \
+  --security-opt label=disable --ipc host -e OMP_NUM_THREADS=2 \
+  -p "127.0.0.1:$port:$port" --entrypoint python -v "$PWD:$PWD" -w "$PWD" \
+  -v "$weights:/model:ro" "$image" deploy/rsinfer.py serve /model \
+  --workspace "$workspace" --run "$run" --host 0.0.0.0 --port "$port" --device cuda \
+  --max-context 33792 --max-rows 16 --max-slots 88 --token-budget "$budget" \
+  --kv-dtype fp8 --set "state.kv.pages=$pages" --mem-fraction 0.70 --overlap \
+  --set model.qwen4_ple_host=true --set model.qwen4_prefill_kmajor=true \
+  --set "model.qwen4_dense_w8_bytes=$w8_bytes" --set "model.qwen4_decode_hc_w8=$hc" \
+  --cuda-graph required --graph-buckets 1 2 4 8 16 --graph-memory-bytes 2147483648 \
+  "${spec[@]}"
+
+api="http://127.0.0.1:$port"
+ready=false
+for ((attempt=0; attempt<180; attempt++)); do
+  [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || break
+  if curl -fsS --max-time 3 "$api/v1/models" >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  sleep 5
+done
+if [[ $ready != true ]]; then
+  docker logs "$container" >&2
+  exit 1
+fi
+
+docker exec "$container" bash -o pipefail -c \
+  'grep -h "^core.plan: " "$1"/host-a/snapshots/.run/worker-*/log | tail -n 1' _ "$run" \
+  | tee "$bench/$run_id-plan.log" \
+  | python3 -c '
+import json
+import sys
+
+graph = json.loads(sys.stdin.read().split("core.plan: ", 1)[1])["cuda_graph"]
+assert graph["mode"] == "required" and graph["buckets"] == [1, 2, 4, 8, 16] and not graph["reason"], graph
+if sys.argv[1] != "nospec":
+    assert graph["verify"] and graph["draft"] and graph["greedy_verify"], graph
+print(graph)
+' "$profile"
+printf 'API=%s\nContainer=%s\nRun=%s\n' "$api" "$container" "$run"
+```
+
+启动日志用 `docker logs <Container>` 查看。每档压测完成后保存容器日志和对应工作区的 `rsinfer.lock.toml`，再用 `docker stop --time 60 <Container>` 停服务。RSInfer、libstrix 和上游 vLLM 依次独占同一台 495 运行，避免两组服务同时占用 GPU。昨晚本机的两个对照启动入口是 `bash .runs/amd-qwen4/bench_engine.sh strix-matrix-mtp2 --start-only` 和 `bash .runs/amd-qwen4/bench_engine.sh upstream-matrix --start-only`。libstrix 无投机使用 `strix-matrix`。这三个入口已固定镜像及配置，libstrix 走主机 PLE、FP8 KV 和 GPU-only，分别使用宿主端口 `18155` 和 `18154`，对照服务的模型名均为 `qwen4`。
+
+## 压测方法与原始结果
+
+25 项按冻结 manifest 的顺序执行。512、2K、8K 的冷 prefill 测 C1、C4、C8，32K 测 C1、C4，共 11 项，每请求生成 1 token。512、2K、8K 的解码测 C1、C4、C8、C16，32K 测 C1、C4，共 14 项，每请求生成 256 token。每场景先按同样并发预热一轮，然后用独立提示计时三轮。压测客户端使用流式 `/v1/completions`、`temperature=0`、`seed=0`、`ignore_eos=true`，根据服务端 `usage` 核对实际输入和输出 token 数。计时轮次逐个执行，每轮内并发发出请求。
+
+单场景命令可用于先复测 512/256、C1。检查 8K/256、C16 时，使用 `i8192-o256-c16.json`，并将 `--input-tokens` 和 `--concurrency` 分别设为 `8192` 和 `16`。
+
+```bash
+bench=.runs/amd-qwen4
+python3 deploy/packages/qwen4/benchmark.py --url http://127.0.0.1:18156 \
+  --model Qwen4-35B-A3B-FP8 --prompts "$bench/acceptance/i512-o256-c1.json" \
+  --input-tokens 512 --output-tokens 256 --concurrency 1 \
+  --warmup-rounds 1 --rounds 3 --timeout 900
+```
+
+将下面代码保存为 `bench-qwen4-matrix.py`。运行 `python3 bench-qwen4-matrix.py http://127.0.0.1:18156 Qwen4-35B-A3B-FP8 .runs/amd-qwen4/matrix/repro-mtp2` 可重放完整矩阵。可在末尾追加场景 ID，仅复测指定负载。小批量 HC 用 `i512-o256-c1 i512-o256-c4 i8192-o256-c1`，4,096 预算用 `i512-o1-c1 i2048-o1-c1 i8192-o1-c1 i32768-o1-c1`。对照组只需换 URL、模型名和独立的结果目录。
+
+```python
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+url, model, output, *selected = sys.argv[1:]
+corpus = Path(os.environ.get("QWEN4_CORPUS_DIR", ".runs/amd-qwen4/acceptance"))
+manifest = (corpus / "manifest.json").read_bytes()
+if hashlib.sha256(manifest).hexdigest() != "0c434281134fdb793dfadf40660974a04a269d8b2e055352b05c1bcd6e244503":
+    raise SystemExit("Unexpected acceptance manifest SHA-256")
+cases = {case["case"]: case for case in json.loads(manifest)}
+unknown = set(selected) - cases.keys()
+if unknown:
+    raise SystemExit(f"Unknown cases: {sorted(unknown)}")
+cases = {name: case for name, case in cases.items() if not selected or name in selected}
+for name, case in cases.items():
+    prompts = corpus / f"{name}.json"
+    if hashlib.sha256(prompts.read_bytes()).hexdigest() != case["sha256"]:
+        raise SystemExit(f"Prompt SHA-256 mismatch: {prompts}")
+
+results = Path(output)
+results.mkdir(parents=True, exist_ok=False)
+for name, case in cases.items():
+    print(name, flush=True)
+    command = [
+        sys.executable, "deploy/packages/qwen4/benchmark.py", "--url", url, "--model", model,
+        "--prompts", str(corpus / f"{name}.json"), "--input-tokens", str(case["input"]),
+        "--output-tokens", str(case["output"]), "--concurrency", str(case["concurrency"]),
+        "--warmup-rounds", "1", "--rounds", "3", "--timeout", "900",
+    ]
+    pending = results / f"{name}.pending"
+    with pending.open("w") as stdout, (results / f"{name}.stderr").open("w") as stderr:
+        subprocess.run(command, stdout=stdout, stderr=stderr, check=True)
+    pending.replace(results / f"{name}.json")
+print(f"Completed {len(cases)} cases in {results}")
+```
+
+冻结语料在本机 `.runs/amd-qwen4/acceptance/`，随工作区保留。新机器复测时复制目录或把 `QWEN4_CORPUS_DIR` 指向同一份语料。每场景 JSON 保存三轮吞吐和逐请求 TTFT、TPOT。用 `median_prompt_tokens_per_second` 比较冷 prefill，用 `median_output_tokens_per_second` 比较解码，延迟看 `ttft_seconds` 和 `tpot_seconds` 的 p50/p95。端到端吞吐用整轮实际 token 数除以该轮墙钟时间。原始夜间数据在 `matrix/amd-capacity-acceptance-{nospec,mtp2}/`、`matrix/amd-hc-final-mtp2/` 和 `matrix/amd-capacity-budget4096-mtp2/`。对照汇总保存在 `amd-capacity-acceptance-{nospec,mtp2}-vs-strix.md` 和 `amd-capacity-acceptance-nospec-vs-upstream.md`，门槛为吞吐至少达到对照的 97%，TTFT、TPOT 的 p50/p95 至多为对照的 1.05 倍。
