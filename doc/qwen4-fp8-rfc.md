@@ -1,9 +1,9 @@
 # RFC: Qwen4-35B-A3B-FP8 原生移植到 RSInfer（2026-12-15）
 
-状态：**草案，待评审**。本 RFC 是 `port-model-to-rsinfer` skill 的 **G0 交付物**（组件映射表 +
-参照环境锁定），评审通过后才进入 Stage 1 动代码。
+状态：**G0 决策已定（2026-12-16），待进入 Stage 1**。本 RFC 是 `port-model-to-rsinfer` skill 的
+**G0 交付物**（组件映射表 + 参照环境锁定）。§8 的四项决策已由负责人拍板，见该节。
 
-分支：`feat/nvidia-5090-qwen4-fp8`（已 rebase 到最新 `master`，领先 8 个提交）。
+分支：`feat/nvidia-5090-qwen4-fp8`（已 rebase 到最新 `master`）。
 硬件：4×RTX 5090（sm_120，32 GiB/卡）。
 关联文档：[`doc/qwen4-fp8-goal.md`](qwen4-fp8-goal.md)、[`doc/qwen4-fp8-bringup.md`](qwen4-fp8-bringup.md)（均早于本 RFC，部分结论已被本 RFC 修正）。
 
@@ -17,9 +17,11 @@
 
 ### 非目标（本 RFC 范围外）
 
-- 视觉塔（`model.visual.*`，27 层 ViT）：先纯文本 `language_model_only`，视觉后续单独排期。
 - 超越 vLLM 基线的自定义优化（skill 铁律 4）。
 - 在裸核 `engine/` 里硬编码任何 Qwen4 专属逻辑（skill 铁律 5）。
+
+> **范围更新（2026-12-16）**：视觉塔（`model.visual.*`，27 层 ViT，333 个 tensor，
+> `language_model_only: false`）**进范围**，不再跳过。文本塔仍需先跑通，VIT 随后接。
 
 ---
 
@@ -27,32 +29,35 @@
 
 | 项 | vLLM 基线（正在跑） | RSInfer 侧 | 一致性 |
 |---|---|---|---|
-| 镜像 | `vllm/vllm-openai:qwen4`（本地 `35f69816aef3`） | `rsinfer-5090:v0.34.0`（基于 `vllm/vllm-openai:v0.34.0`） | ⚠️ **不一致，见 §2.1** |
+| 镜像 | `vllm/vllm-openai:qwen4`（`35f69816aef3`） | `rsinfer-5090:v0.34.0`（基于 `vllm/vllm-openai:v0.34.0`） | ⚠️ **不一致，见 §2.1** |
 | vLLM 版本 | `0.1.dev26393+gf247de72b` | 不依赖 vLLM 运行时 | — |
 | Python | 3.14 | 3.12.3 | ⚠️ 不同 |
-| torch / CUDA | 2.14.0+cu130 | 2.14.0+cu130 | ✅ |
+| torch / CUDA | 2.14.0+**cu132** | 2.14.0+**cu130** | ⚠️ **build 不同** |
 | triton | 3.8.0 | 3.8.0 | ✅ |
-| flashinfer | 0.7.3 | 0.7.3 | ✅ |
+| flashinfer | **0.7.6** | **0.7.3** | ⚠️ **不同** |
 | GPU | 5090 ×4（TP=4） | 5090 ×4 | ✅ |
 | 权重 | `…/Qwen/Qwen4-35B-A3B-FP8` | 同 | ✅ |
 | 上游源码 | `vllm/models/qwen4_exp/`，`qwen4` 镜像含 49 个 `.py` | — | 见 §2.1 |
 
-### 2.1 发现的差异（评审需定夺）
+### 2.1 已定的决策与遗留差异
 
-**两件事必须澄清，因为它们直接违反 skill「参照环境锁定 / 运行库版本一致」的要求：**
+**决策（2026-12-16）：参照真源 = 正在跑的 `qwen4` 镜像**（vLLM `0.1.dev26393+gf247de72b`，
+`qwen4_exp/` 49 个 `.py`），不是 v0.34.0 的 42 个。已冻结存档：
 
-1. **`qwen4` 镜像的 qwen4 实现是新于 v0.34.0 的**：
-   - `vllm/vllm-openai:qwen4` = vLLM `0.1.dev26393`，Python 3.14，`qwen4_exp/` **49** 个 `.py`；
-   - `vllm/vllm-openai:v0.34.0` = vLLM `0.34.0`，Python 3.12，`qwen4_exp/` **42** 个 `.py`。
-   我们的 RSInfer 容器基于 v0.34.0，**比线上基线旧 7 个文件**。移植要以哪份为准？
-   → **建议：以正在跑的 `qwen4` 镜像里的 `qwen4_exp/` 为搬运真源**（它就是线上基线的行为），
-   把它当参照冻结存档（记录 vLLM commit `f247de72b`）。
-2. **Python 3.14 vs 3.12**：RSInfer `requires-python >=3.12`，v0.34.0 镜像是 3.12。基线镜像
-   是 3.14。运行库（torch/triton/flashinfer）版本一致，Python 主版本差异不直接改变数值，但
-   **必须记录**，排查精度问题时优先排除。
+- 目录：`/mnt2/y00842095/rsinfer-qwen4-ref/`（**仓库外**，不进 git；见其中 `REFERENCE.md`）
+- 内容：`qwen4_exp/`（49 文件）+ parser / reasoning / tool / renderer
+- 镜像 digest：`sha256:35f69816aef3…` / `@sha256:63a160daa7b2…`
 
-> **G0 冻结动作**：把 `qwen4` 镜像的 `qwen4_exp/` 源码 + `config.json` + 权重 index 快照
-> 拷到仓库外的参照目录（不进 `engine/`），记录 vLLM commit、镜像 digest、checkpoint revision。
+**遗留差异（Stage 3 精度对齐前必须处理）**：
+
+| 项 | 基线 `qwen4` | 我们的 v0.34.0 | 影响 |
+|---|---|---|---|
+| torch CUDA build | cu132 | cu130 | kernel 编译/数值可能不同 |
+| flashinfer | 0.7.6 | 0.7.3 | attention kernel 行为可能不同 |
+| Python | 3.14 | 3.12 | 不直接改数值，排除问题时优先查 |
+
+→ **行动项**：G3 之前，要么把 RSInfer 容器升到与基线一致的 torch/flashinfer，要么在对照
+结论里显式承认这三处差异并单独验证。skill 要求"运行库版本一致"。
 
 ---
 
@@ -175,12 +180,16 @@ deploy/packages/kernels-qwen4-gpu/         # 生产 GPU 算子（Stage 2 新建�
 
 ---
 
-## 8. 评审需要拍板的问题
+## 8. 决策（2026-12-16 已拍板）
 
-1. **参照真源**：以 `qwen4` 镜像（vLLM `0.1.dev`，49 文件）为准，还是 v0.34.0（42 文件）？
-   → 建议前者。
-2. **并行形态**：G4 基线对比时，RSInfer 走什么并行？（vLLM 基线是 TP=4）
-   → 建议先 TP1 单卡小层集对齐精度，再定全模型并行方案。
-3. **KV 量化**：先 BF16 诊断，还是直接上 `nvfp4`（基线脚本用的是 `--kv-cache-dtype nvfp4` + FP8 indexer）？
-   → 建议先 BF16，Stage 4 再切 nvfp4。
-4. **MTP 优先级**：G3 阶段是否就上 MTP？→ 建议 G4 再加（skill 铁律 4）。
+| # | 问题 | 决策 |
+|---|---|---|
+| 1 | 参照真源 | **`qwen4` 镜像**（vLLM `0.1.dev26393`，49 文件）。已冻结到 `/mnt2/y00842095/rsinfer-qwen4-ref/` |
+| 2 | 并行形态 | **先 TP1 单卡对齐精度**；先追平基线，再做后续优化 |
+| 3 | KV 量化 | **先 BF16 诊断**（基线用 nvfp4 + FP8 indexer，Stage 4 再切） |
+| 4 | MTP 优先级 | **G4 再加**（先追平非投机基线） |
+| 5 | VIT（视觉塔） | **进范围，不跳过**（文本塔先跑通，VIT 随后接） |
+| 6 | 交付方式 | 本 PR 只含 G0 产物；**模型包暂不另开 PR**（等 G0 落地后在同一分支继续） |
+
+**G0 关闭**：参照环境已冻结、组件映射表已产出、六项决策已定。下一步进入 **Stage 1**
+（四层包骨架 + config + 随机 checkpoint + `model@1`）。

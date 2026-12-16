@@ -75,13 +75,17 @@ qwen3_5`，32 层 vs 64 层），单张 32 GiB 5090 装得下，走的还是 GDN
 脚本里改模型/端口：
 
 ```sh
-MODEL_DIR=/mnt2/y00842095/huggface_models/Qwen/Qwen3.8-27B GPUS=4,5,6,7 PORT=8088 \
+MODEL_DIR=/mnt2/y00842095/huggface_models/Qwen/Qwen3.8-27B GPUS=0,1,2,3 PORT=8088 \
     bash deploy/docker/start_rsinfer_qwen38.sh
 ```
 
 ## GPU 与端口
 
-- 0–3 号卡被在跑的 vLLM 容器（`nvidia-qwen`，30 GiB/张）占着；compose 里显式指定 **4–7**。
+- 0–3 号卡被在跑的 vLLM 容器（`nvidia-qwen`，30 GiB/张）占着；compose 里用
+  `device_ids: ["4","5","6","7"]` 把**宿主 4–7** 给进来。
+- **容器内 GPU 索引是本地索引 0–3**：docker 会把 `device_ids` 重映射，宿主 4 → 容器 0。
+  所以 `--gpu` / `GPUS` 要传 **0..3**（单卡精度验证传 `0`），**不要传宿主索引 4–7**，否则
+  worker 会以 `torch sees no CUDA device` 退出。启动脚本默认 `GPUS=0`。
 - 宿主 8088 被在跑的 vLLM（host 网络）占着，所以映射成 **`8089:8088`**：宿主访问 8089，
   容器内引擎仍监听 8088（与 vLLM 脚本一致）。宿主上若 8089 也被占，改 compose 的左边。
 

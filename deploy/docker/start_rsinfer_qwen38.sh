@@ -11,10 +11,15 @@
 #   RSINFER_WS        workspace for `pkg install`   (default /opt/rsinfer/ws)
 #   MODEL_DIR         model directory               (default the 4B hybrid below)
 #   SERVED_NAME       served model name             (default YJ/Qwen3.8)
-#   GPUS              comma-separated device ids    (default 4)
+#   GPUS              comma-separated CONTAINER device ids (default 0 — see below)
 #   PORT              HTTP port                     (default 8088)
 #   WS_PROFILE        --device / --arch / --cuda for `pkg install` (default cuda)
 #   SPEC              "1" to enable EAGLE/MTP speculation (default off)
+#
+# GPU indices are CONTAINER-LOCAL: compose pins host GPUs 4-7 with
+# `device_ids: ["4","5","6","7"]`, which the runtime remaps to container indices 0-3.
+# Passing a host index (e.g. 4) here would match nothing and the worker dies with
+# "torch sees no CUDA device" — use 0..3, or 0 for the single-GPU correctness run.
 set -euo pipefail
 
 ulimit -n 65536
@@ -30,9 +35,8 @@ WS="${RSINFER_WS:-$REPO/ws}"
 # checkpoint.
 MODEL_DIR="${MODEL_DIR:-/mnt2/y00842095/huggface_models/Qwen/Qwen3.5-4B}"
 SERVED_NAME="${SERVED_NAME:-YJ/Qwen3.8}"
-GPUS="${GPUS:-4}"
+GPUS="${GPUS:-0}"
 PORT="${PORT:-8088}"
-export CUDA_VISIBLE_DEVICES="$GPUS"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 # Enable the host proxy for `pkg install` if the operator provided it. The host exports
