@@ -1,6 +1,6 @@
 # Qwen4 FP8 在 AMD 495 上的实测与验收
 
-2026-12-16 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md) · [技术博客素材与证据索引](qwen4-fp8-gfx1151-blog-notes.md)
+2026-12-16 · `feat/amd-mx495-qwen4-fp8` · [从 GitHub 手动部署](../2026-12-16-amd-495-qwen4-fp8-deploy.md) · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md) · [技术博客素材与证据索引](qwen4-fp8-gfx1151-blog-notes.md)
 
 ## 可复现环境
 
