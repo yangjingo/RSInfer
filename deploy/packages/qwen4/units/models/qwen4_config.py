@@ -37,6 +37,9 @@ class Qwen4Config:
     ple_conv: int
     vocab: int
     eos: int
+    max_pos: int = 1 << 20
+    rope_theta: float = 1e7
+    partial_rotary_factor: float = 0.25
 
     @classmethod
     def from_hf(cls, root: dict[str, Any]) -> Qwen4Config:
@@ -49,16 +52,22 @@ class Qwen4Config:
         if not q or q.get('quant_method') != 'fp8' or q.get('activation_scheme') != 'dynamic' or q.get('weight_block_size') != [128,128]:
             raise ValueError('expected dynamic block-128 FP8 checkpoint')
         layers = tuple(t['layer_types'])
-        if not layers or len(layers) != t['num_hidden_layers'] or any(k not in ('linear_attention','full_attention') for k in layers):
+        # The official checkpoint names the QSA layers 'full_attention'; HF calls them
+        # 'indexed_attention'. Both are the same layer kind here.
+        layers = tuple('full_attention' if k == 'indexed_attention' else k for k in layers)
+        if not layers or len(layers) != t['num_hidden_layers'] or any(k not in ('linear_attention', 'full_attention') for k in layers):
             raise ValueError('invalid layer schedule')
         if int(t['indexer_kv_heads']) != 1:
             raise ValueError('only MQA indexer supported')
         ple = tuple(int(i)-1 for i in t['ple_layer_ids'])
+        rope = t.get('rope_parameters') or t.get('rope_scaling') or {}
         c = cls(layers, int(t['hidden_size']), int(t['num_attention_heads']), int(t['num_key_value_heads']), int(t['head_dim']),
             int(t['linear_num_key_heads']), int(t['linear_num_value_heads']), int(t['linear_key_head_dim']), int(t['linear_value_head_dim']), int(t['linear_conv_kernel_dim']),
             int(t['indexer_n_heads']), int(t['indexer_head_dim']), int(t['indexer_compress_ratio']), int(t['indexer_budget']),
             int(t['hc_count']), int(t['hc_lowrank']), int(t['num_experts']), int(t['num_experts_per_tok']), int(t['moe_intermediate_size']), int(t['shared_expert_intermediate_size']),
-            ple, int(t['ngram_size']), int(t['heads_per_ngram']), int(t['ple_embed_dim']), int(t['ple_conv_kernel_size']), int(t['vocab_size']), int(t['eos_token_id']))
+            ple, int(t['ngram_size']), int(t['heads_per_ngram']), int(t['ple_embed_dim']), int(t['ple_conv_kernel_size']), int(t['vocab_size']), int(t['eos_token_id']),
+            int(t.get('max_position_embeddings', 1 << 20)), float(rope.get('rope_theta', t.get('rope_theta', 1e7))),
+            float(t.get('partial_rotary_factor', rope.get('partial_rotary_factor', 1.0))))
         positive = (c.hidden,c.heads,c.kv_heads,c.head_dim,c.gdn_k_heads,c.gdn_v_heads,c.gdn_k_dim,c.gdn_v_dim,c.gdn_conv,c.index_heads,c.index_dim,c.ratio,c.budget,c.hc,c.hc_rank,c.experts,c.topk,c.intermediate,c.shared_intermediate,c.ngram,c.ngram_heads,c.ple_dim,c.ple_conv,c.vocab)
         if any(n <= 0 for n in positive):
             raise ValueError('nonpositive model dimension')
