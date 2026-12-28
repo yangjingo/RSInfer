@@ -14,6 +14,8 @@ DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
     ("qwen4.hc_inject_mix@1", "Residual injection, next RMSNorm and gated mix", ops.hc_inject_mix, Tolerance(atol=0.02, rtol=0.02), False),
     ("qwen4.ngram_hash@1", "EOS-aware n-gram IDs from checkpoint buffers", ops.ngram_hash, Tolerance(), True),
     ("qwen4.ple_lookup@1", "Gather original PLE FP8 bytes", ops.ple_lookup, Tolerance(), True),
+    ("qwen4.moe_gated_add@1", "Add the sigmoid-gated shared expert", ops.moe_gated_add,
+     Tolerance(atol=0, rtol=0), False),
     ("qwen4.ple_gate@1", "PLE signed square-root gate", ops.ple_gate, Tolerance(atol=1e-5, rtol=1e-5), False),
     ("qwen4.ple_conv@1", "Causal depthwise convolution with explicit history", ops.ple_conv, Tolerance(atol=1e-5, rtol=1e-5), False),
     ("qwen4.qsa_expand@1", "Causal selected-block expansion and compact partial tail", ops.qsa_expand, Tolerance(), True),
@@ -30,7 +32,7 @@ DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
 
 CAPTURABLE = (
     "qwen4.hc_norm@1", "qwen4.hc_mix@1", "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1",
-    "qwen4.ple_lookup@1", "qwen4.ple_gate@1",
+    "qwen4.ple_lookup@1", "qwen4.ple_gate@1", "qwen4.moe_gated_add@1",
     "qwen4.gdn_output_gate@1", "qwen4.linear@1", "qwen4.paged_index_score@1", "qwen4.qsa_select@1", "qwen4.qsa_expand@1",
 )
 

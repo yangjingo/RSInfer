@@ -86,6 +86,10 @@ def ple_lookup(table: torch.Tensor, ids: torch.Tensor, stage_host: bool = False)
     return table[ids]
 
 
+def moe_gated_add(routed: torch.Tensor, shared: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    return routed + shared * logits.sigmoid()
+
+
 def ple_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Inputs key/query already group-normalized; value is one hidden vector."""
     dtype = key.dtype

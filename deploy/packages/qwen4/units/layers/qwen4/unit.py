@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from core.contracts.plan import BatchPlan, PersistentBatch, PlanKey
 from core.contracts.records import Column
 from core.contracts.state import StateDecl
-from layers.qwen4.metadata import Metadata, device_index
+from layers.qwen4.metadata import Metadata, QsaRows, device_index
 from layers.solutions import Kernels  # pyright: ignore[reportMissingImports] - provided by layers-common
 from models.qwen4_config import Qwen4Config
 from models.qwen4_states import SLOTS
@@ -20,7 +20,8 @@ from models.qwen4_weights import PREFILL_KMAJOR, W8_CODES, W8_SCALES
 
 
 DEFINITIONS = (
-    "qwen4.moe_fp8@1", "qwen4.gdn_output_gate@1", "qwen4.linear@1", "qwen4.hc_norm@1", "qwen4.hc_mix@1",
+    "qwen4.moe_fp8@1", "qwen4.moe_gated_add@1", "qwen4.gdn_output_gate@1", "qwen4.linear@1",
+    "qwen4.hc_norm@1", "qwen4.hc_mix@1",
     "qwen4.hc_inject@1", "qwen4.hc_inject_mix@1", "qwen4.ngram_hash@1", "qwen4.ple_lookup@1", "qwen4.ple_gate@1",
     "qwen4.paged_index_score@1", "qwen4.qsa_select@1", "qwen4.qsa_expand@1", "qwen4.paged_sparse_gqa@1",
 )
@@ -160,6 +161,7 @@ class Layer:
         meta = self.metadata
         if meta is None:
             raise RuntimeError("Qwen4 layers ran before prepare")
+        qsa = meta.qsa_rows(self.cfg.ratio, self.cfg.budget, self.phase == "graph")
         mixed = None
         fuse_prefill = self.phase == "prefill" and streams.shape[0] >= 512
         fuse_decode = self.decode_hc and self.phase != "prefill" and streams.shape[0] <= 8
@@ -168,7 +170,7 @@ class Layer:
             if layer in self.cfg.ple_layers:
                 streams = self._ple(layer, meta, streams, input_ids, weights)
             x, normed = self._mix(streams, weights, ATTN_HC) if mixed is None else mixed
-            streams, normed, output = self._blocks(layer, meta, streams, x, normed, positions, weights)
+            streams, normed, output = self._blocks(layer, meta, qsa, streams, x, normed, positions, weights)
             next_layer = layer + 1
             if offset + 1 < len(layers) and next_layer not in self.cfg.ple_layers:
                 following = layers[offset + 1]
@@ -181,13 +183,13 @@ class Layer:
             mixed = None
         return streams
 
-    def _blocks(self, layer: int, meta: Metadata, streams: torch.Tensor, x: torch.Tensor, normed: torch.Tensor,
-                positions: torch.Tensor, weights: Mapping[str, torch.Tensor]
+    def _blocks(self, layer: int, meta: Metadata, qsa: QsaRows, streams: torch.Tensor, x: torch.Tensor,
+                normed: torch.Tensor, positions: torch.Tensor, weights: Mapping[str, torch.Tensor]
                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cfg.layers[layer] == "linear_attention":
             output = self._gdn(layer, meta, x, weights)
         else:
-            output = self._qsa(layer, meta, x, positions, weights)
+            output = self._qsa(layer, meta, qsa, x, positions, weights)
         inject = weights[ATTN_HC + "block_inject_weight.weight"]
         streams, x, normed = self._inject_mix(streams, normed, output, inject, weights, MLP_HC)
         return streams, normed, self._moe(x, weights)
@@ -256,7 +258,8 @@ class Layer:
         prefix = "mlp.shared_expert."
         gate, up = self.linear(x, weights, prefix + "gate_up_proj.weight").chunk(2, dim=-1)
         shared = self.linear(F.silu(gate) * up, weights, prefix + "down_proj.weight")
-        return routed + shared * self.linear(x, weights, "mlp.shared_expert_gate.weight").sigmoid()
+        gate_logit = self.linear(x, weights, "mlp.shared_expert_gate.weight")
+        return self.kernels(self.phase, "qwen4.moe_gated_add@1")(routed, shared, gate_logit)
 
     def _gdn(self, layer: int, meta: Metadata, x: torch.Tensor, weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         if self.gdn is None:
@@ -293,7 +296,7 @@ class Layer:
             return values.clamp(-limit, limit).to(torch.float8_e4m3fn).view(torch.uint8)
         return values.to(pool.dtype)
 
-    def _qsa(self, layer: int, meta: Metadata, x: torch.Tensor, positions: torch.Tensor,
+    def _qsa(self, layer: int, meta: Metadata, qsa: QsaRows, x: torch.Tensor, positions: torch.Tensor,
              weights: Mapping[str, torch.Tensor]) -> torch.Tensor:
         cfg, p = self.cfg, "self_attn."
         pool = self.kv.bind(layer).buffers()
@@ -312,31 +315,24 @@ class Layer:
         history = self.slots.bind(layer).buffers()["index_history"] if paged_history is None else None
         if paged_history is not None:
             paged_history[meta.write_slots] = raw
-        tokens = torch.arange(x.shape[0], device=x.device)
-        boundary = (meta.positions + 1).remainder(cfg.ratio) == 0
-        complete = tokens if self.phase == "graph" else tokens[boundary]
-        if complete.numel():
-            offsets = torch.arange(1 - cfg.ratio, 1, device=x.device)
+        if qsa.complete.numel():
             if history is not None:
-                raw_context = meta.read_history(raw, history, complete, offsets)
+                offsets = torch.arange(1 - cfg.ratio, 1, device=x.device)
+                raw_context = meta.read_history(raw, history, qsa.complete, offsets)
             else:
                 assert paged_history is not None
-                raw_context = meta.read_pages(paged_history, complete, offsets, self.page)
+                # Page size is a multiple of the compression ratio, so a
+                # complete group occupies one contiguous physical slice.
+                raw_context = paged_history.view(-1, cfg.ratio, cfg.index_dim)[qsa.slots]
             pooled = raw_context.float().mean(1).to(x.dtype)
             normalized = self.norm.gemma_rms(pooled, weights[p + "k_layernorm.weight"], self.eps).unsqueeze(1)
-            anchors = (meta.positions[complete] + 1 - cfg.ratio).clamp_min(0)
-            rotated = self._index_rope(normalized, anchors).squeeze(1)
-            slots = meta.write_slots[complete] // cfg.ratio
-            if self.phase == "graph":
-                # Incomplete groups write only the reserved padding page.
-                slots = torch.where(boundary, slots, 0)
-            pool["index"][slots] = rotated
+            pool["index"][qsa.slots] = self._index_rope(normalized, qsa.anchors).squeeze(1)
         if history is not None:
             meta.save_history(raw, history)
         prefill_rows = meta.prefill.row_lengths if meta.prefill is not None else ()
         if meta.longest <= cfg.budget:
-            ids = torch.arange(meta.longest, device=x.device, dtype=torch.int32).expand(x.shape[0], -1)
-            ids = torch.where(ids <= meta.positions[:, None], ids, -1)
+            assert qsa.dense is not None
+            ids = qsa.dense
         else:
             projected_q = projected[:, :-cfg.index_dim].reshape(-1, cfg.index_heads, cfg.index_dim)
             normed_q = self.norm.gemma_rms(projected_q, weights[p + "q_layernorm.weight"], self.eps)
@@ -346,10 +342,8 @@ class Layer:
                 meta.positions, cfg.ratio, cfg.budget, prefill_rows)
             chosen = self.kernels(self.phase, "qwen4.qsa_select@1")(score, meta.positions, cfg.ratio, cfg.block_topk)
             ids = self.kernels(self.phase, "qwen4.qsa_expand@1")(chosen, meta.positions, cfg.ratio)
-            if self.phase == "graph":
-                dense = torch.arange(ids.shape[-1], device=x.device, dtype=torch.int32)[None, :]
-                dense = torch.where(dense <= meta.positions[:, None], dense, -1)
-                ids = torch.where(meta.positions[:, None] < cfg.budget, dense, ids)
+            if qsa.dense is not None:
+                ids = torch.where(meta.positions[:, None] < cfg.budget, qsa.dense, ids)
         output = self.kernels(self.phase, "qwen4.paged_sparse_gqa@1")(
             q.reshape(-1, cfg.heads, cfg.head_dim), pool["k"], pool["v"], meta.pages, meta.lanes, ids, self.page,
             prefill_rows)

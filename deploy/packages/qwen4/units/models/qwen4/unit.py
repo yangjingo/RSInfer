@@ -12,7 +12,7 @@ from models.qwen4_config import Qwen4Config
 from models.qwen4_states import PAGED, SLOTS, declarations as state_declarations
 from models.qwen4_weights import (PREFILL_KMAJOR, W8_CODES, W8_SCALES, CheckpointLoader,
                                  declarations as weight_declarations, dense_w8_declarations,
-                                 prefill_kmajor_declarations, vocabulary_layout)
+                                 prefill_kmajor_declarations, prefill_output_pitch, vocabulary_layout)
 
 
 LAYER = "layers.qwen4@1"
@@ -77,7 +77,15 @@ class Qwen4:
         self.stores = {PAGED: ctx.use("state.kv.paged@1"), SLOTS: ctx.use("state.qwen4.aux@1")}
         self.loader = CheckpointLoader(cfg, weights, ple, dense_w8, pack_w8, speculative, prefill_kmajor)
         ctx.register("state.weights@1", self.loader.load_weights, label="load Qwen4 FP8 weights")
-        self.weights.declare(weights_and_copies, allocate=self._host_ple_weight if host_ple else None)
+
+        def allocate(decl: WeightDecl) -> torch.Tensor | None:
+            if host_ple and decl.name.endswith(".ngram_embedding.weight"):
+                return torch.empty(decl.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+            if kmajor and (pitch := prefill_output_pitch(decl)) is not None:
+                return torch.empty_strided(decl.shape, (pitch, 1), dtype=torch.bfloat16, device="cuda")
+            return None
+
+        self.weights.declare(weights_and_copies, allocate=allocate)
         self.top = self.weights.bind("")
         weight_buffers = self.top.buffers()
         if not kmajor and any(name.endswith(PREFILL_KMAJOR) for name in weight_buffers):
@@ -87,7 +95,14 @@ class Qwen4:
                 if (name.endswith(".ngram_embedding.weight") and tensor.device.type != "meta"
                         and host_ple != (tensor.device.type == "cpu")):
                     raise ValueError("Restart the Qwen4 engine to change PLE weight placement")
-        tensor_bytes = sum(t.numel() * t.element_size() for t in weight_buffers.values()
+        if kmajor:
+            for decl in weights:
+                pitch = prefill_output_pitch(decl)
+                tensor = weight_buffers[decl.name]
+                if pitch is not None and tensor.device.type != "meta" and tensor.stride(0) != pitch:
+                    raise ValueError("Restart the Qwen4 engine to change the prefill weight layout")
+        # Account for the unused bytes between rows of strided projections.
+        tensor_bytes = sum(t.untyped_storage().nbytes() for t in weight_buffers.values()
                            if not host_ple or t.device.type != "cpu")
         holder = ctx.use("state.holder@1")
         holder.size(states, tensor_bytes)
@@ -110,12 +125,6 @@ class Qwen4:
         self.mtp_weights: Mapping[str, torch.Tensor] = {}
         self.mtp_mixer_weights: Mapping[str, torch.Tensor] = {}
         self.draft_output_weights: Mapping[str, torch.Tensor] = {}
-
-    @staticmethod
-    def _host_ple_weight(decl: WeightDecl) -> torch.Tensor | None:
-        if decl.name.endswith(".ngram_embedding.weight"):
-            return torch.empty(decl.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
-        return None
 
     def _refresh_weights(self) -> None:
         if self.cached_generation != self.top.generation:

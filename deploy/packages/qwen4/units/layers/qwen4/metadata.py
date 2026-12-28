@@ -33,6 +33,16 @@ class Prefill:
 
 
 @dataclass(frozen=True)
+class QsaRows:
+    """Row indices for pooling, physical index slots and RoPE positions shared by the stack."""
+
+    complete: torch.Tensor
+    slots: torch.Tensor
+    anchors: torch.Tensor
+    dense: torch.Tensor | None
+
+
+@dataclass(frozen=True)
 class Metadata:
     lanes: torch.Tensor
     starts: torch.Tensor
@@ -51,10 +61,10 @@ class Metadata:
     def decode_bucket(cls, size: int, context: int, page: int, device: torch.device, verify_steps: int = 0) -> Metadata:
         row = torch.arange(size, device=device)
         steps = verify_steps or 1
-        lanes = row.repeat_interleave(steps)
+        lanes = row.repeat_interleave(steps).int()
         slots = torch.zeros_like(row)
         tokens = torch.zeros_like(lanes)
-        pages = slots.new_zeros((size, (context + page - 1) // page))
+        pages = slots.new_zeros((size, (context + page - 1) // page), dtype=torch.int32)
         tracks = slots.clone() if verify_steps else None
         return cls(lanes, row * steps, tokens, pages, tokens.clone(), slots,
                    row.repeat(2), slots.new_zeros(2 * size), context, None, verify_steps, tracks)
@@ -117,7 +127,7 @@ class Metadata:
         lanes = device_index([i for i, length in enumerate(counts) for _ in range(length)], device)
         positions = device_index([p for begin, length in zip(before, counts, strict=True)
                                   for p in range(begin, begin + length)], device)
-        pages = table[row_index, :longest:page].long() // page
+        pages = (table[row_index, :longest:page] // page).int()
         slots = slot_map[row_index].long()
         tracked, destinations, cutoffs = batch.track(SLOTS)
         by_row = {row: lane for lane, row in enumerate(rows)}
@@ -161,15 +171,40 @@ class Metadata:
                               device_index(checkpoint_slots, device), device_index(finished, device),
                               device_index(finished_slots, device),
                               tuple((count, start + count) for start, count in zip(before, counts, strict=True)))
-        return cls(lanes, device_index(starts[:len(rows)], device), positions, pages,
+        return cls(lanes.int(), device_index(starts[:len(rows)], device), positions, pages,
                    table[row_index[lanes], positions].long(), slots, saves, targets, longest, prefill,
                    verify_steps, device_index(verify_tracks, device) if verify_steps else None)
 
-    def read_pages(self, values: torch.Tensor, tokens: torch.Tensor, offsets: torch.Tensor,
-                   page: int) -> torch.Tensor:
-        positions = (self.positions[tokens, None] + offsets[None, :]).clamp_min(0)
-        physical = self.pages[self.lanes[tokens, None], positions // page] * page + positions % page
-        return values[physical]
+    def qsa_rows(self, ratio: int, budget: int, graph: bool = False) -> QsaRows:
+        """Share group boundaries and causal rows across all QSA layers in this forward."""
+        if self.prefill is not None:
+            # Compute the ragged group ends on the host. Device boolean indexing
+            # would synchronize the stream to discover the output size.
+            ends: list[int] = []
+            base = 0
+            for count, end in self.prefill.row_lengths:
+                start = end - count
+                first = ratio - 1 - start % ratio
+                ends.extend(range(base + first, base + count, ratio))
+                base += count
+            complete = device_index(ends, self.positions.device)
+            anchors = self.positions[complete] - (ratio - 1)
+            slots = self.write_slots[complete] // ratio
+        else:
+            # Decode and verify graphs have fixed shapes. Incomplete groups
+            # may only write the reserved padding page.
+            complete = torch.arange(self.positions.numel(), device=self.positions.device)
+            anchors = (self.positions - (ratio - 1)).clamp_min(0)
+            boundary = (self.positions + 1).remainder(ratio) == 0
+            slots = torch.where(boundary, self.write_slots // ratio, 0)
+        dense = None
+        if self.longest <= budget or graph:
+            # A sparse graph also covers short rows. Match the expansion's
+            # fixed width (completed groups followed by the partial tail).
+            width = self.longest if self.longest <= budget else budget + ratio - 1
+            ids = torch.arange(width, device=self.positions.device, dtype=torch.int32)
+            dense = torch.where(ids <= self.positions[:, None], ids, -1)
+        return QsaRows(complete, slots, anchors, dense)
 
     def read_history(self, values: torch.Tensor, history: torch.Tensor, tokens: torch.Tensor, offsets: torch.Tensor,
                      padding: int = 0) -> torch.Tensor:

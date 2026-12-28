@@ -2,10 +2,9 @@
 # Copyright 2023-2026 SGLang Team
 # SPDX-License-Identifier: Apache-2.0
 """SGLang's ``fused_sigmoid_gating_delta_rule_update`` (sglang/kernels/ops/attention/linear/
-fused_sigmoid_gating_recurrent.py, e838360; LICENSE.sglang) for a GDN verify step (doc/specs/mtp.md):
-varlen sequences, ``disable_state_update`` and ``intermediate_states_buffer``. Only the GDN chain path
-is kept: no KDA gate or lower bound, no tree mask, no ReplaySSM ring, no CuTe DSL matching, no PDL;
-the launch config is its default (``BV = min(next_pow2(V), 32)``, one warp)."""
+fused_sigmoid_gating_recurrent.py, e838360; LICENSE.sglang) for a GDN verify step (doc/specs/mtp.md).
+Only the fixed-width chain path is used. Each row verifies the same number of tokens and
+can commit a different prefix of its intermediate states after sampling."""
 
 from __future__ import annotations
 
@@ -65,29 +64,26 @@ def verify_conv(x: torch.Tensor, state: torch.Tensor, weight: torch.Tensor, bias
     return output
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log, a, dt_bias, softplus_beta, softplus_threshold, q, k, v, b, o, h0_source, h0_indices, stride_h0_source,
-    cu_seqlens, intermediate_states_buffer, intermediate_state_indices, cache_steps, scale, T, stride_a, stride_q,
+    intermediate_states_buffer, intermediate_state_indices, cache_steps, scale, steps: tl.constexpr, stride_a, stride_q,
     stride_k, stride_v, stride_b,
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr, DISABLE_STATE_UPDATE: tl.constexpr,
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
 ):
     i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_k = 0
     i_h = i_hv // (HV // H)
-    bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-    all = T
-    T = eos - bos
+    bos = i_n * steps
 
-    o_k = i_k * BK + tl.arange(0, BK)
+    o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
     p_q = q + bos * stride_q + i_h * K + o_k
     p_k = k + bos * stride_k + i_h * K + o_k
     p_v = v + bos * stride_v + i_hv * V + o_v
     p_b = b + bos * stride_b + i_hv
-    p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
+    p_o = o + (bos * HV + i_hv) * V + o_v
     p_A_log = A_log + i_hv
     p_a = a + bos * stride_a + i_hv
     p_dt_bias = dt_bias + i_hv
@@ -107,7 +103,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
 
     step_idx = 0
-    for _ in range(0, T):
+    for _ in range(0, steps):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
@@ -157,17 +153,20 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 def fused_sigmoid_gating_delta_rule_update(
     A_log: torch.Tensor, a: torch.Tensor, dt_bias: torch.Tensor, softplus_beta: float, softplus_threshold: float,
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, b: torch.Tensor, initial_state_source: torch.Tensor,
-    initial_state_indices: torch.Tensor, cu_seqlens: torch.Tensor, scale: float | None = None,
+    initial_state_indices: torch.Tensor, steps: int, scale: float | None = None,
     use_qk_l2norm_in_kernel: bool = False, disable_state_update: bool = False,
     intermediate_states_buffer: torch.Tensor | None = None, intermediate_state_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``q``, ``k`` ``[1, T, H, K]``, ``v`` ``[1, T, HV, V]``, ``a``, ``b`` ``[T, HV]``, sequences by
-    ``cu_seqlens``; the pool ``initial_state_source`` ``[slots, HV, V, K]``; ``intermediate_states_buffer``
+    """``q``, ``k`` ``[1, T, H, K]``, ``v`` ``[1, T, HV, V]``, ``a``, ``b`` ``[T, HV]``, T = rows * steps.
+    The pool ``initial_state_source`` is ``[slots, HV, V, K]``; ``intermediate_states_buffer`` is
     ``[lanes, steps, HV, V, K]``. Returns ``[1, T, HV, V]``."""
     _, T, H, K = k.shape
     V, HV = v.shape[-1], v.shape[2]
-    N = len(cu_seqlens) - 1
-    BV, num_warps = min(triton.next_power_of_2(V), 32), 1
+    N = initial_state_indices.numel()
+    if steps < 1 or N * steps != T:
+        raise ValueError("GDN verify requires a fixed number of tokens per row")
+    # Split the V axis only. Keep the original one-warp reduction over K.
+    BV = 2 if K == V == 128 else min(triton.next_power_of_2(V), 32)
     BK = triton.next_power_of_2(K)
     NV = triton.cdiv(V, BV)
     assert triton.cdiv(K, BK) == 1, "NK > 1 is not supported yet"
@@ -177,10 +176,10 @@ def fused_sigmoid_gating_delta_rule_update(
     fused_sigmoid_gating_delta_rule_update_kernel[(NV, N, HV)](
         A_log=A_log, a=a, dt_bias=dt_bias, softplus_beta=softplus_beta, softplus_threshold=softplus_threshold,
         q=q, k=k, v=v, b=b, o=o, h0_source=initial_state_source, h0_indices=initial_state_indices,
-        stride_h0_source=initial_state_source.stride(0), cu_seqlens=cu_seqlens,
+        stride_h0_source=initial_state_source.stride(0), steps=steps,
         intermediate_states_buffer=intermediate_states_buffer, intermediate_state_indices=intermediate_state_indices,
-        cache_steps=cache_steps, scale=scale, T=T, stride_a=a.stride()[-2], stride_q=q.stride()[1],
+        cache_steps=cache_steps, scale=scale, stride_a=a.stride()[-2], stride_q=q.stride()[1],
         stride_k=k.stride()[1], stride_v=v.stride()[1], stride_b=b.stride()[-2], H=H, HV=HV, K=K, V=V, BK=BK, BV=BV,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel, DISABLE_STATE_UPDATE=disable_state_update,
-        CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None, num_warps=num_warps, num_stages=3)
+        CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None, num_warps=1, num_stages=3)
     return o.squeeze(0)

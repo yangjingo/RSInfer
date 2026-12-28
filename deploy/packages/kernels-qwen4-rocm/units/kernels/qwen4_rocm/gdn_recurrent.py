@@ -188,7 +188,8 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    # Two value rows per warp keep the 128-wide recurrent state small on gfx1151.
+    BV = 2 if K == V == 128 else min(triton.next_power_of_2(V), 32)
     num_stages = 3
     num_warps = 1
 
