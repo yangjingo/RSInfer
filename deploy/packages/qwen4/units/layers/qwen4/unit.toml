@@ -1,0 +1,26 @@
+[unit]
+id = "layers.qwen4"
+kind = "logic"
+process = ["worker"]
+entry = "layers.qwen4.unit:Unit"
+
+[provides]
+services = ["layers.qwen4@1"]
+
+[requires]
+services = ["kernels.catalog@1", "state.kv.paged@1"]
+
+[capabilities]
+accept_config = true
+
+[config]
+"qwen4.backend" = { type = "str", default = "reference", binding = "startup", doc = "Qwen4 layer kernels (hc/qsa/moe): a backend of the kernel catalog, e.g. reference" }
+"qwen4.prefill_backend" = { type = "str", default = "", binding = "startup", doc = "For prefill and mixed steps; empty: qwen4.backend" }
+"qwen4.decode_backend" = { type = "str", default = "", binding = "startup", doc = "For decode steps; empty: qwen4.backend" }
+"qwen4.ratio" = { type = "int", default = 4, binding = "startup", doc = "QSA indexer compression ratio (indexer_compress_ratio)" }
+"qwen4.block_topk" = { type = "int", default = 512, binding = "startup", doc = "QSA selected blocks per token (indexer_budget / compress_ratio)" }
+"qwen4.index_heads" = { type = "int", default = 4, binding = "startup", doc = "QSA indexer query heads (indexer_n_heads)" }
+"qwen4.index_dim" = { type = "int", default = 128, binding = "startup", doc = "QSA indexer head dim (indexer_head_dim)" }
+
+[reads]
+config = ["model.dtype"]
