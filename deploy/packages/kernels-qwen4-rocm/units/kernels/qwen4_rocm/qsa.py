@@ -122,23 +122,54 @@ def paged_index_score(query: torch.Tensor, indexes: torch.Tensor, pages: torch.T
 
 
 @triton.jit
-def _sort_visible(scores, selected, visible, count: tl.constexpr, tile: tl.constexpr):
-    columns = tl.arange(0, tile)
-    values = tl.load(scores + columns, columns < visible, 0.0)
+def _sort_keys(values, columns):
     bits = tl.where(values == 0.0, 0.0, values).to(tl.uint32, bitcast=True)
     sign: tl.constexpr = 0x80000000
     ordered = tl.where((bits & sign) != 0, ~bits, bits ^ sign)
     ordered = tl.where(values != values, 0xFFFFFFFF, ordered)
     # Break equal-score ties by the lowest block ID, including negative zero.
-    keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint32)).to(tl.uint64)
-    keys = tl.topk(tl.where(columns < visible, keys, 0), count, descending=True)
-    ids = (0xFFFFFFFF - keys.to(tl.uint32)).to(tl.int32)
+    return (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - columns.to(tl.uint32)).to(tl.uint64)
+
+
+@triton.jit
+def _write_topk(keys, selected, visible, count: tl.constexpr):
+    winners = tl.topk(keys, count, descending=True)
+    ids = (0xFFFFFFFF - winners.to(tl.uint32)).to(tl.int32)
     rank = tl.arange(0, count)
     tl.store(selected + rank, tl.where(rank < visible, ids, -1))
 
 
 @triton.jit
-def _select_rows(scores, positions, selected, groups: tl.constexpr, stride_s: tl.constexpr,
+def _select_visible(scores, selected, scratch, visible, count: tl.constexpr, tile: tl.constexpr):
+    columns = tl.arange(0, tile)
+    valid = columns < visible
+    values = tl.load(scores + columns, valid, 0.0)
+    keys = _sort_keys(values, columns)
+    if tile >= 4096:
+        # For finite, nonnegative scores, bin IDs preserve weak ordering. Keep the
+        # entire cutoff bin so no score or tie that can enter top-k is discarded.
+        bad = tl.max(((values < 0.0) | (values != values) | (values == float("inf"))).to(tl.int32), 0)
+        scale = 255.0 / tl.maximum(tl.max(values, 0), 1e-20)
+        bins = tl.minimum(255.0, tl.maximum(0.0, values * scale)).to(tl.int32)
+        above = tl.cumsum(tl.histogram(bins, 256), axis=0, reverse=True)
+        cutoff = tl.sum((above >= count).to(tl.int32), 0) - 1
+        keep = valid & (bins >= cutoff)
+        total = tl.sum(keep.to(tl.int32), 0)
+        if (bad == 0) & (total >= count) & (total <= 2 * count):
+            index = tl.cumsum(keep.to(tl.int32), axis=0) - 1
+            tl.store(scratch + index, keys, keep)
+            tl.debug_barrier()
+            slot = tl.arange(0, 2 * count)
+            packed = tl.load(scratch + slot, slot < total, 0)
+            _write_topk(packed, selected, visible, count)
+        else:
+            _write_topk(tl.where(valid, keys, 0), selected, visible, count)
+    else:
+        _write_topk(tl.where(valid, keys, 0), selected, visible, count)
+
+
+@triton.jit
+def _select_rows(scores, positions, selected, scratch, groups, stride_s,
                  ratio: tl.constexpr, count: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(0)
     visible = tl.minimum(tl.maximum(tl.load(positions + row) + 1, 0) // ratio, groups)
@@ -152,23 +183,25 @@ def _select_rows(scores, positions, selected, groups: tl.constexpr, stride_s: tl
     if unchanged:
         tl.store(selected + rank, tl.where(rank < visible, rank, -1))
     elif tile > 1024 and visible <= 1024:
-        _sort_visible(scores, selected, visible, count, 1024)
-    elif tile > 4096 and visible <= 4096:
-        _sort_visible(scores, selected, visible, count, 4096)
+        _select_visible(scores, selected, None, visible, count, 1024)
     else:
-        _sort_visible(scores, selected, visible, count, tile)
+        if tile >= 4096:
+            scratch += row * (2 * count)
+        _select_visible(scores, selected, scratch, visible, count, tile)
 
 
 def select(catalog, scores: torch.Tensor, positions: torch.Tensor, ratio: int, count: int) -> torch.Tensor:
     """Select stable block IDs for sparse prefill and decode batches."""
     rows, groups = scores.shape
-    if (count != 512 or not count <= groups <= 16384 or rows > 2048 or scores.dtype != torch.float32
+    if (count != 512 or not count <= groups <= 16384 or rows > 4096 or scores.dtype != torch.float32
             or scores.stride(1) != 1 or not positions.is_contiguous()):
         return catalog.resolve("reference.qwen4.qsa_select@1")(scores, positions, ratio, count)
     result = positions.new_empty((rows, count), dtype=torch.int32)
     if rows:
-        _select_rows[(rows,)](scores, positions, result, groups, scores.stride(0), ratio,
-                             count, triton.next_power_of_2(groups), num_warps=16)
+        tile = triton.next_power_of_2(groups)
+        scratch = scores.new_empty((rows, 2 * count), dtype=torch.uint64) if tile >= 4096 else None
+        _select_rows[(rows,)](scores, positions, result, scratch, groups, scores.stride(0), ratio, count, tile,
+                             num_warps=8 if groups <= 4096 else 16)
     return result
 
 

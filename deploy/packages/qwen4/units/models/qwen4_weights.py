@@ -71,6 +71,14 @@ def dense_w8_declarations(weights: Sequence[WeightDecl], byte_budget: int,
     return names, packed
 
 
+def prefill_output_pitch(decl: WeightDecl) -> int | None:
+    """Apply vLLM's ROCm 128-byte row padding to the profiled GDN and QSA output projections."""
+    if (decl.format == "bf16" and decl.name.endswith((".linear_attn.out_proj.weight", ".self_attn.o_proj.weight"))
+            and len(decl.shape) == 2 and decl.shape[1] % 1024 == 0):
+        return decl.shape[1] + 64
+    return None
+
+
 def prefill_kmajor_declarations(
     weights: Sequence[WeightDecl], cfg: Qwen4Config,
 ) -> tuple[dict[str, int], list[WeightDecl]]:

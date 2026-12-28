@@ -17,7 +17,7 @@ from models.qwen4_config import Qwen4Config, state_layout
 from models.qwen4_states import PAGED, SLOTS, declarations as state_declarations
 from models.qwen4_weights import (PREFILL_KMAJOR, CheckpointLoader, PLELayout,
                                  declarations as weight_declarations, dense_w8_declarations,
-                                 prefill_kmajor_declarations, vocabulary_layout)
+                                 prefill_kmajor_declarations, prefill_output_pitch, vocabulary_layout)
 
 
 def config() -> dict[str, Any]:
@@ -114,6 +114,22 @@ def test_official_ple_rows_and_joint_checkpoint_layout() -> None:
     assert fp8.tensors["index"] == qsa.tensors["index"]
 
 
+@pytest.mark.covers(edges=("decl", "data"), kinds=("logic",))
+def test_prefill_padding_preserves_logical_rows() -> None:
+    for suffix in ("linear_attn.out_proj.weight", "self_attn.o_proj.weight"):
+        decl = WeightDecl("layers.3." + suffix, (8, 4096))
+        pitch = prefill_output_pitch(decl)
+        assert pitch == 4160
+        weight = torch.empty_strided(decl.shape, (pitch, 1), dtype=torch.bfloat16)
+        source = torch.randn_like(weight).contiguous()
+        weight.copy_(source)
+        assert torch.equal(weight, source)
+        assert weight.untyped_storage().nbytes() == source.numel() * 2 + 7 * 128
+        assert prefill_output_pitch(WeightDecl(decl.name, (8, 512))) is None
+        assert prefill_output_pitch(WeightDecl(decl.name, decl.shape, "u8")) is None
+    assert prefill_output_pitch(WeightDecl("layers.0.mlp.gate.weight", (256, 2048))) is None
+
+
 def test_dense_w8_copies_are_refilled_in_place() -> None:
     cfg = Qwen4Config.from_hf(config())
     index = [WeightDecl("lm_head.weight", (16, 1024), "bf16")]
@@ -191,6 +207,31 @@ def test_prefill_maps_a_checkpoint_inside_the_chunk_and_a_final_checkpoint() -> 
     assert meta.finished_slots.tolist() == [5]
 
 
+@pytest.mark.covers(edges=("data", "state"), kinds=("logic",))
+def test_qsa_groups_follow_request_positions_and_nonconsecutive_pages() -> None:
+    pages = torch.tensor([[0, 0], [10, 3], [2, 8], [1, 6]])
+    table = (pages[:, :, None] * 8 + torch.arange(8)).flatten(1)
+    buffers = {"req_to_token": table, f"slots.{SLOTS}": torch.arange(4)}
+    batch = cast(PersistentBatch, SimpleNamespace(binding=SimpleNamespace(buffers=lambda: buffers),
+                                                 track=lambda _: ([], [], [])))
+    plan = BatchPlan(Column.of("i32", [1, 0, 2]), Column.of("i32", [6, 0, 5]), Column.of("i32", [6, 3, 1]),
+                     Column.of("i64", [17] * 11), Column.of("u8", [0, 0, 0]), "prefill", 0)
+    meta = Metadata.from_batch(batch, plan, 8)
+    groups = meta.qsa_rows(4, 12)
+    assert groups.complete.tolist() == [1, 5, 8]
+    assert groups.anchors.tolist() == [4, 8, 0]
+    assert groups.slots.tolist() == [5, 16, 2]
+    assert torch.arange(88).view(-1, 4)[groups.slots].tolist() == [
+        [20, 21, 22, 23], [64, 65, 66, 67], [8, 9, 10, 11]]
+    assert groups.dense is not None
+    assert groups.dense.shape == (11, 12)
+    assert groups.dense[6].tolist() == [0, 1] + [-1] * 10
+    assert meta.qsa_rows(4, 8).dense is None
+    partial = msgspec.structs.replace(plan, num_tokens=Column.of("i32", [1, 0, 2]),
+                                     tokens=Column.of("i64", [17] * 3))
+    assert Metadata.from_batch(batch, partial, 8).qsa_rows(4, 8).slots.numel() == 0
+
+
 def test_verify_bucket_has_distinct_token_positions_and_row_track_slots() -> None:
     buffers = {"req_to_token": torch.tensor([[0] * 8, list(range(4, 12)), [0] * 8, list(range(48, 56))]),
                f"slots.{SLOTS}": torch.tensor([0, 3, 0, 7])}
@@ -204,9 +245,16 @@ def test_verify_bucket_has_distinct_token_positions_and_row_track_slots() -> Non
     assert meta.lanes.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
     assert meta.track_slots is not None
     assert meta.track_slots.tolist() == [10, 9, 0, 0]
-    raw = torch.arange(56)
-    assert meta.read_pages(raw, torch.tensor([2, 5]), torch.tensor([-3, -2, -1, 0]), 4).tolist() == [
-        [52, 53, 54, 55], [5, 6, 7, 8]]
+    groups = meta.qsa_rows(4, 4)
+    assert groups.complete.tolist() == list(range(12))
+    assert groups.slots.tolist() == [0, 0, 13, 0, 1, 0] + [0] * 6
+    assert groups.anchors[[2, 4]].tolist() == [4, 0]
+    assert groups.dense is None
+    assert meta.pages.dtype == meta.lanes.dtype == torch.int32
+    replay = meta.qsa_rows(4, 4, graph=True)
+    assert replay.dense is not None and replay.dense.shape == (12, 7)
+    assert replay.dense[3].tolist() == [0, 1, 2, -1, -1, -1, -1]
+    assert torch.equal(replay.slots, groups.slots)
 
 
 def test_mtp_uses_the_official_draft_tensors_and_paged_index_history() -> None:

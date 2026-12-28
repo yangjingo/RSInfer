@@ -31,6 +31,9 @@ def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     split_k = features > 4096 and 16 <= columns <= 512
     tile_k = 1024 if split_k else triton.next_power_of_2(features)
     tile_n = 16 if split_k or features <= 1024 else 4
+    # Run the four long HC injection dot products in independent workgroups.
+    if columns == 4 and features == 8192:
+        tile_n = 1
     splits = triton.cdiv(features, tile_k)
     shape = (splits, rows, columns) if split_k else (rows, columns)
     out = torch.empty(shape, dtype=torch.float32 if split_k else x.dtype, device=x.device)

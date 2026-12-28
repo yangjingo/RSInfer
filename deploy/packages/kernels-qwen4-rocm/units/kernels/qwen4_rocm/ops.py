@@ -12,25 +12,7 @@ from typing import Any
 import torch
 
 from . import dense, gdn_conv, gdn_recurrent, gdn_track, gdn_verify
-
-
-def align_routes(picked: torch.Tensor, block: int, experts: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Group flattened route IDs by expert into a fixed, block-aligned buffer."""
-    ids = picked.flatten().long()
-    total = ids.numel()
-    order = torch.argsort(ids, stable=True)
-    counts = ids.new_zeros((experts,)).scatter_add_(0, ids, torch.ones_like(ids))
-    blocks = (counts + block - 1) // block
-    block_ends = blocks.cumsum(0)
-    starts = counts.cumsum(0) - counts
-    sorted_experts = ids[order]
-    rank = torch.arange(total, device=ids.device) - starts[sorted_experts]
-    destinations = ((block_ends - blocks)[sorted_experts] * block + rank)
-    capacity = min(total, (total + experts * (block - 1) + block - 1) // block)
-    sorted_ids = torch.full((capacity * block,), total, device=ids.device, dtype=torch.int32)
-    sorted_ids.scatter_(0, destinations, order.int())
-    expert_ids = torch.searchsorted(block_ends, torch.arange(capacity, device=ids.device), right=True).int()
-    return sorted_ids, expert_ids, (block_ends[-1:] * block).int()
+from .routes import align_routes
 
 
 class StrixMoe:
@@ -61,6 +43,12 @@ class StrixMoe:
         torch.ops.strix.moe_fp8_run(middle, output, x, first, second, gate_up_scale, down_scale, [block, block],
                                    factors, picked, sorted_ids, expert_ids, post, route, bm, bn, "silu", False, True, True)
         return output.reshape(x.shape[0], picked.shape[1], second.shape[1]).sum(1)
+
+
+def moe_gated_add(routed: torch.Tensor, shared: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(routed)
+    torch.ops.strix.moe_gated_add_bf16(result, routed, shared, logits)
+    return result
 
 
 def paged_sparse_gqa(query: torch.Tensor, k: torch.Tensor, v: torch.Tensor, page_table: torch.Tensor,
@@ -240,9 +228,8 @@ def gdn_track_states(conv: torch.Tensor, temporal: torch.Tensor, slots: torch.Te
 def gdn_verify_recurrent(a_log: torch.Tensor, dt_bias: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                          a: torch.Tensor, b: torch.Tensor, temporal: torch.Tensor, slots: torch.Tensor,
                          tape: torch.Tensor, lanes: torch.Tensor, steps: int) -> torch.Tensor:
-    offsets = torch.arange(slots.numel() + 1, device=q.device, dtype=torch.int32) * steps
     return gdn_verify.fused_sigmoid_gating_delta_rule_update(
-        a_log, a, dt_bias, 1.0, 20.0, q, k, v, b, temporal, slots, offsets,
+        a_log, a, dt_bias, 1.0, 20.0, q, k, v, b, temporal, slots, steps,
         use_qk_l2norm_in_kernel=True, disable_state_update=True,
         intermediate_states_buffer=tape, intermediate_state_indices=lanes)
 

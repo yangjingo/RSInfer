@@ -20,3 +20,6 @@ packages = ["kernels-qwen4", "kernels-reference"]
 
 [entry]
 units_root = "units"
+
+[verify]
+pytest = ["tests/test_gfx1151.py"]
