@@ -1,6 +1,6 @@
 # Qwen4 FP8 在 AMD 495 上的优化博客素材
 
-2026-12-16 整理 · 2026-12-25 复核 · `feat/amd-mx495-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md) · [完整实测与复现命令](qwen4-fp8-gfx1151.md)
+2026-12-16 整理 · 2026-12-25 复核 · `feat/amd-gfx1151-qwen4-fp8` · [优化 RFC](../2026-12-15-qwen4-fp8-amd-max-pro-495-rfc.md) · [完整实测与复现命令](qwen4-fp8-gfx1151.md)
 
 ## 可改写的开篇
 

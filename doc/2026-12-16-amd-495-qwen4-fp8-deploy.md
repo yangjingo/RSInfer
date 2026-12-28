@@ -1,6 +1,6 @@
 # 在 AMD 495 上手动部署 RSInfer 与 Qwen4 FP8
 
-2026-12-16 · 使用 [yangjingo/RSInfer 的 AMD 分支](https://github.com/yangjingo/RSInfer/tree/feat/amd-mx495-qwen4-fp8) · 已验证代码 `9a0d4fa`
+2026-12-16 · 2026-12-28 更新分支名 · 使用 [yangjingo/RSInfer 的 AMD 分支](https://github.com/yangjingo/RSInfer/tree/feat/amd-gfx1151-qwen4-fp8) · 原部署验证版本 `9a0d4fa`
 
 在 **AMD 495 宿主机的 Bash** 中执行下列命令。首次部署需要 Git、Docker、Python 3、curl，登录账号需要能运行 Docker、访问 GitHub，并能读取机器上的官方 FP8 权重。服务提供 OpenAI 兼容接口，地址为 `http://127.0.0.1:18156/v1`，模型名为 `Qwen4-35B-A3B-FP8`。
 
@@ -32,7 +32,7 @@ docker inspect rsinfer-495-manual --format '{{range .Mounts}}{{println .Destinat
   set -e
   mkdir -p "$HOME/rsinfer-amd-495"
   cd "$HOME/rsinfer-amd-495"
-  git clone --single-branch --branch feat/amd-mx495-qwen4-fp8 https://github.com/yangjingo/RSInfer.git RSInfer
+  git clone --single-branch --branch feat/amd-gfx1151-qwen4-fp8 https://github.com/yangjingo/RSInfer.git RSInfer
   git clone https://github.com/open-agent-infra/rsinfer-packages.git rsinfer-packages
   git -C rsinfer-packages checkout --detach 71a35abd8eebbad4bac7c87556046989c4d6a3f6
   git -C RSInfer log -1 --format='%H %s'
@@ -162,13 +162,37 @@ ssh -N -L 127.0.0.1:18156:127.0.0.1:18156 用户名@AMD主机
 | 停止并释放 GPU | `docker stop --timeout 60 rsinfer-495-manual` |
 | 重新启动已停止的容器 | `docker start rsinfer-495-manual`，然后重复第 3、4 步 |
 
+**旧部署只需迁移一次。** 如果本地还在原 AMD 功能或性能分支上，先运行下列命令。它会检查新分支包含当前提交，并更新本地分支名和跟踪关系。用 `--single-branch` 克隆的目录还需要更新抓取规则。此步骤不切换代码版本，也不重启服务。新部署可直接跳过。
+
+```bash
+(
+  set -e
+  cd "$HOME/rsinfer-amd-495/RSInfer"
+  current=$(git branch --show-current)
+  case "$current" in
+    feat/amd-mx495-qwen4-fp8|perf/amd-mx495-qwen4-fp8) ;;
+    *) exit 1 ;;
+  esac
+  test -z "$(git status --porcelain)"
+  branch=feat/amd-gfx1151-qwen4-fp8
+  test -z "$(git branch --list "$branch")"
+  git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+  git merge-base --is-ancestor HEAD "origin/$branch"
+  if [ "$(git config --get-all remote.origin.fetch)" = "+refs/heads/$current:refs/remotes/origin/$current" ]; then
+    git remote set-branches origin "$branch"
+  fi
+  git branch -m "$branch"
+  git branch --set-upstream-to="origin/$branch"
+)
+```
+
 更新代码时，使用最初部署的账号，从宿主机运行下列命令。先拉取远端分支，确认可以快进后再停机更新。容器每次启动都会从挂载的代码重新装包。保留宿主机上的两个仓库和模型目录，随后按第 3、4 步重新验收。
 
 ```bash
 (
   set -e
   cd "$HOME/rsinfer-amd-495/RSInfer"
-  branch=feat/amd-mx495-qwen4-fp8
+  branch=feat/amd-gfx1151-qwen4-fp8
   test "$(git branch --show-current)" = "$branch"
   test -z "$(git status --porcelain)"
   git fetch origin "$branch"

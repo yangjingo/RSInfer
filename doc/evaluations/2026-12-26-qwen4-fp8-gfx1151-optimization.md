@@ -2650,7 +2650,7 @@ PLE 的表放在主机锁页内存。原实现对大批量 prefill 在 CPU 上�
 | 提交版，2 GiB，跨层 HC 关 | 从空容器重新执行修正后的全部步骤，五档图、验证和草稿链齐全 | 34.62 / 14.32 / 44.25 |
 | vLLM + libstrix，2 GiB | 已录图，映射设备并禁用 NPU，含热身 4 条请求按长度结束 | 51.00 / 51.35 / 53.28 |
 
-三组都是 MTP=2，分块 2,048。复现时有其他动态 GPU 任务。这些数值反映刚起服的那几轮，适合检查交接流程和暴露启动抖动，不能替换完整矩阵。另一个容易忽略的区别是源码来源。在 PR 建立前的检查中使用本机待提交的源码，下面的 GitHub 命令则取远端同一分支。
+三组都是 MTP=2，分块 2,048。复现时有其他动态 GPU 任务。这些数值反映刚起服的那几轮，适合检查交接流程和暴露启动抖动，不能替换完整矩阵。另一个容易忽略的区别是源码来源。在 PR 建立前的检查中使用本机待提交的源码，下面的 GitHub 命令从合并后的分支取回原始优化提交 `634c182`，固定复测版本。
 
 ## 从 GitHub 分支到本机复测
 
@@ -2667,7 +2667,8 @@ IMAGE=ghcr.io/asf0/strix-vllm:0.3.4@sha256:a41ab508ebe960f6c542b29c2cfab0f685711
 WEIGHTS=${QWEN4_FP8_DIR:-"$HOME/models/Qwen4-35B-A3B-FP8"}
 CODE="$LAB/RSInfer"
 REGISTRY="$LAB/rsinfer-packages/packages"
-git clone --branch perf/amd-mx495-qwen4-fp8 https://github.com/yangjingo/RSInfer.git "$CODE"
+git clone --single-branch --branch feat/amd-gfx1151-qwen4-fp8 https://github.com/yangjingo/RSInfer.git "$CODE"
+git -C "$CODE" switch --detach 634c182106a43261513d492b288840ba3c8d70cd
 git -C "$CODE" worktree add --detach "$LAB/before" "$BASE"
 git clone https://github.com/open-agent-infra/rsinfer-packages.git "$LAB/rsinfer-packages"
 git -C "$LAB/rsinfer-packages" checkout --detach 71a35abd8eebbad4bac7c87556046989c4d6a3f6

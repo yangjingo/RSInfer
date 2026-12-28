@@ -1,6 +1,8 @@
 # RSInfer｜AMD 495 真机验证与上游 PR 手册
 
-**本地 Agent 执行手册 · 2026-12-28 · 真机结果待采集**
+**历史验证手册 · 2026-12-28 · [上游 PR #27](https://github.com/open-agent-infra/RSInfer/pull/27) 已合入。**
+
+原候选分支已经删除。下文保留当时的流程，`run.sh`、`ci.sh` 和 `submit.sh` 会检查原始分支和提交，现已无法按原样运行。需要复核解析器时，可按第 1 节获取脚本，再使用文末附录的固定提交。无需重新发 PR。
 
 目标是在同一台 Ryzen AI Max+ PRO 495 / Radeon 8065S 上，证明候选修复让原部署命令删掉 `--arch gfx1151` 后，自动选包、实际装包、请求期算子调用和输出仍与显式基线一致。**四组验收、CPU 回归和提交范围全部通过，再开一个上游 PR。任何一项缺证据，都先保留日志。**
 
@@ -15,7 +17,7 @@
 ```bash
 set -euo pipefail
 CHECKOUT=$(mktemp -d "$HOME/rsinfer495-kit.XXXXXXXX")
-git clone --depth 1 --single-branch --branch feat/amd-mx495-qwen4-fp8 \
+git clone --depth 1 --single-branch --branch feat/amd-gfx1151-qwen4-fp8 \
   https://github.com/yangjingo/RSInfer.git "$CHECKOUT"
 cd "$CHECKOUT"
 KIT="$(git rev-parse --show-toplevel)/doc/evaluations/amd495-rocm-probe"

@@ -1,6 +1,6 @@
 # RFC · Ryzen AI Max+ PRO 495 上的 Qwen4 FP8 移植与性能追平
 
-2026-12-15 提出 · 2026-12-28 更新 · 实施中 · `feat/amd-mx495-qwen4-fp8`
+2026-12-15 提出 · 2026-12-28 更新 · 实施中 · `feat/amd-gfx1151-qwen4-fp8`
 
 [本轮技术报告与完整矩阵](evaluations/2026-12-26-qwen4-fp8-gfx1151-optimization.md) · [分支部署与压测](evaluations/2026-12-26-qwen4-fp8-gfx1151-optimization.md#从-github-分支到本机复测) · [原版部署](2026-12-16-amd-495-qwen4-fp8-deploy.md) · [首轮验收记录](evaluations/qwen4-fp8-gfx1151.md)
 
@@ -20,7 +20,7 @@
 
 ## 范围与实现
 
-首期覆盖 Ryzen AI Max+ PRO 495、Radeon 8065S（`gfx1151`）、单 GPU、TP1、纯文本。最长输入 32,768 token，总上下文 33,792，并发上限 16。视觉、百万 token 上下文及其他权重格式留给后续工作。
+分支名中的 `gfx1151` 是 [ROCm 使用的 LLVM 编译目标](https://rocm.docs.amd.com/en/docs-10.1.0/reference/gpu-specs.html)。首期实测仅覆盖 Ryzen AI Max+ PRO 495 搭载的 Radeon 8065S，单 GPU、TP1、纯文本。相同编译目标的其他机型仍需独立验证。最长输入 32,768 token，总上下文 33,792，并发上限 16。视觉、百万 token 上下文及其他权重格式留给后续工作。
 
 - **权重**使用[官方 Qwen4-35B-A3B-FP8 固定版本](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/4d35041fcd017a5608bd83bb65388757919d029c)的 33 个原始分片，只读挂载。MoE 专家保留 FP8 及块级 scale。W8 副本来自部分 BF16 投影，仅在运行时生成。KV 用 FP8，索引用 BF16。
 - **模型与状态**由 [qwen4](../deploy/packages/qwen4/DESIGN.md) 装配。40 层中每组包含 3 层 GDN 和 1 层 QSA。MTP=2 使用官方草稿层，按实际接受长度提交 GDN、QSA 与 PLE 历史。约 19.1 GiB 的 PLE 表驻留主机锁页内存。
